@@ -17,7 +17,8 @@ The maps are pair-specific but share a lot between pairs, since a cell that is
 strong in general scores high against most partners. ``center`` (the corpus
 mean embedding mu) gives a centered map, F_q(a) . (t - mu), which keeps what
 this pair shares beyond what every protein shares. It sums to
-q . (t - mu) / (|q| |t|), not to the cosine.
+q . (t - mu) / (|q| |t|), not to the cosine. ``decompose_centered`` removes mu
+from both sides' cell features and splits cos(q - mu, t - mu) exactly.
 
 Mapping back to the protein
 ---------------------------
@@ -194,6 +195,25 @@ class Decomposition:
         with np.errstate(divide='ignore', invalid='ignore'):
             return np.where(expected > 0, self.pair / expected, 0.0)
 
+    @property
+    def residual(self) -> np.ndarray:
+        """pair minus its rank-1 part (row x column marginals / cos).
+
+        The rank-1 part is what the pair would look like if every query cell
+        matched every target cell in proportion to how active both are ("core x
+        core"); it is shared by any target. What is left is the correspondence:
+        positive where a query cell matches a target cell more than that
+        predicts. Each row and column sums to zero."""
+        return self.pair - np.outer(self.query_cells.ravel(), self.target_cells.ravel()) / self.cos
+
+    def correspondence(self) -> tuple[np.ndarray, np.ndarray]:
+        """Per-cell correspondence maps (query (hq, wq), target (ht, wt)): each
+        cell's strongest positive residual, i.e. how strongly it has one specific
+        partner on the other side. Pair-specific by construction; not a split of
+        the cosine (does not sum to it)."""
+        R = np.clip(self.residual, 0, None)
+        return (R.max(1).reshape(self.query_cells.shape), R.max(0).reshape(self.target_cells.shape))
+
 
 @torch.no_grad()
 def decompose(fq: torch.Tensor, ft: torch.Tensor, center: Optional[torch.Tensor] = None) -> Decomposition:
@@ -216,6 +236,38 @@ def decompose(fq: torch.Tensor, ft: torch.Tensor, center: Optional[torch.Tensor]
         d.target_centered = ((At.T @ (q - mu)) / (Nt * nq * nt)).reshape(ht, wt).cpu().numpy()
         d.centered_total = float(q @ (t - mu) / (nq * nt))
     return d
+
+
+@torch.no_grad()
+def decompose_centered(fq: torch.Tensor, ft: torch.Tensor, center: torch.Tensor) -> Decomposition:
+    """Split of the centered cosine cos(q - mu, t - mu): both sides' cell features
+    have the corpus mean embedding mu removed, which takes out the direction every
+    cell shares. ``cos`` is then the centered cosine, not the search score, and the
+    entries are signed. Use it only where the centered cosine ranks the target like
+    the search does (select_explain_pairs.py records centered_rank)."""
+    mu = center.double().to(fq.device).reshape(-1, 1, 1)
+    return decompose(fq.double() - mu, ft.double() - mu)
+
+
+def unit(v: torch.Tensor) -> torch.Tensor:
+    v = v.double().reshape(-1)
+    return v / v.norm()
+
+
+@torch.no_grad()
+def split_against(f: torch.Tensor, v: torch.Tensor) -> np.ndarray:
+    """Per-cell split of (mean f / |mean f|) . v: cell a gets F(a).v / (N |mean f|).
+
+    With v = unit(t) this is the exact query map (sums to cos(q, t)). With
+    v = unit(t) - unit(r) it is the contrastive map, the exact split of
+    cos(q, t) - cos(q, r): why t scores higher than the reference r. With
+    v = unit(t) - b, b the mean of unit corpus embeddings, it splits
+    cos(q, t) - mean cos(q, corpus). Contrastive maps are signed."""
+    f = f.double()
+    C, h, w = f.shape
+    A = f.reshape(C, -1)
+    q = A.mean(1)
+    return ((A.T @ v.double().to(A.device).reshape(-1)) / (A.shape[1] * q.norm())).reshape(h, w).cpu().numpy()
 
 
 # ---------------------------------------------------------------------------

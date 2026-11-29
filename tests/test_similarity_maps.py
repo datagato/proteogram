@@ -1,5 +1,6 @@
 """Tests for the exact similarity split, its mapping back to residues, and USalign parsing."""
 import numpy as np
+import pandas as pd
 import torch
 
 from proteogram.v2 import similarity_maps as sm
@@ -134,3 +135,78 @@ def test_channels_present_validates_names():
         assert 'hydrophobicty' in str(e)
     else:
         raise AssertionError('typo not caught')
+
+
+def test_split_against_exact_and_contrastive_sums():
+    torch.manual_seed(1)
+    fq, ft, fr = (torch.relu(torch.randn(512, 16, 16)) for _ in range(3))
+    d = sm.decompose(fq, ft)
+    t_hat, r_hat = sm.unit(ft.mean((1, 2))), sm.unit(fr.mean((1, 2)))
+    exact = sm.split_against(fq, t_hat)
+    assert np.allclose(exact, d.query_cells, atol=1e-12)          # same as the exact query map
+    cos = lambda a, b: float(sm.unit(a.mean((1, 2))) @ sm.unit(b.mean((1, 2))))
+    contrast = sm.split_against(fq, t_hat - r_hat)                 # cos(q, t) - cos(q, r)
+    assert abs(contrast.sum() - (cos(fq, ft) - cos(fq, fr))) < 1e-9
+    bg = (t_hat + r_hat) / 2                                       # mean of unit embeddings
+    assert abs(sm.split_against(fq, t_hat - bg).sum() - (cos(fq, ft) - (cos(fq, ft) + cos(fq, fr)) / 2)) < 1e-9
+
+
+def test_residual_and_correspondence():
+    torch.manual_seed(2)
+    fq, ft = torch.relu(torch.randn(512, 16, 16)), torch.relu(torch.randn(512, 16, 16))
+    d = sm.decompose(fq, ft)
+    R = d.residual
+    assert np.abs(R.sum(1)).max() < 1e-12 and np.abs(R.sum(0)).max() < 1e-12
+    cq, ct = d.correspondence()
+    assert cq.shape == (16, 16) and ct.shape == (16, 16)
+    assert (cq >= 0).all() and (ct >= 0).all()
+    assert np.isclose(cq.max(), np.clip(R, 0, None).max())
+
+
+def test_burial_controlled_score_removes_contact_count():
+    import explain_similarity_maps as esm
+    rng = np.random.default_rng(0)
+    deg = rng.integers(0, 30, 200).astype(float)
+    y = rng.random(200) < 0.5
+    # A map that is only burial: nothing left after removing contact count.
+    assert abs(esm.auroc(esm.remove_rank_trend(2 * deg + 1, deg), y) - 0.5) < 0.1
+    assert np.allclose(esm.remove_rank_trend(2 * deg + 1, deg), 0, atol=1e-9)
+    # Burial plus a target-specific term: that term survives.
+    score = deg + 20 * y
+    assert esm.auroc(esm.remove_rank_trend(score, deg), y) > 0.9
+    assert np.allclose(esm.remove_rank_trend(score, np.ones(200)),
+                       pd.Series(score).rank() - pd.Series(score).rank().mean())
+    t = esm.map_test_table(pd.DataFrame({'auroc_m_query': [0.6] * 6, 'disc_partial_m': [0.6] * 5 + [0.4]}), ['m'])
+    assert t.loc['m', 'partial'] == 0.6 and abs(t.loc['m', 'partial_gt05'] - 5 / 6) < 1e-12
+
+
+def test_signed_display_keeps_sign_and_zero():
+    import explain_similarity_maps as esm
+    s = np.array([-2.0, -0.5, 0.0, 1.0, 4.0])
+    b = esm.bfactor_scores(s, signed=True)
+    assert np.allclose(b, [-50, -12.5, 0, 25, 100])          # 0 stays 0, sign kept
+    assert np.allclose(esm.bfactor_scores(s, signed=False), [0, 0, 0, 25, 100])
+    assert np.allclose(esm.bfactor_scores(-s, signed=True), -b)
+    assert np.all(esm.bfactor_scores(np.zeros(4), signed=True) == 0)
+    assert esm.signed_limit(np.array([[-3.0, 1.0]]), np.array([[2.0]])) == 3.0
+    assert esm.signed_limit(np.zeros((2, 2))) == 1.0
+    # PyMOL: blue below 0, orange above, neutral base.
+    pml = esm.pymol_scores_script(signed=True)
+    assert 'color z0, all' in pml and 'color n1, b < -10' in pml and 'color p5, b > 90' in pml
+    assert 'b < ' not in esm.pymol_scores_script(signed=False)
+    # Contrastive and centered maps are drawn signed; exact and correspondence are not.
+    assert set(esm.SIGNED_MAPS) == {'centered', 'contrast_bg', 'contrast_decoy'}
+
+
+def test_decompose_centered_splits_centered_cosine():
+    torch.manual_seed(1)
+    fq, ft = torch.relu(torch.randn(64, 8, 8)), torch.relu(torch.randn(64, 6, 6))
+    mu = torch.relu(torch.randn(64)) * 0.5
+    d = sm.decompose_centered(fq, ft, mu)
+    q, t = fq.double().mean((1, 2)) - mu.double(), ft.double().mean((1, 2)) - mu.double()
+    ref = float(q @ t / (q.norm() * t.norm()))
+    assert abs(d.cos - ref) < 1e-12
+    assert abs(d.query_cells.sum() - ref) < 1e-12 and abs(d.target_cells.sum() - ref) < 1e-12
+    assert abs(d.pair.sum() - ref) < 1e-12
+    # mu = 0 is the ordinary split
+    assert np.allclose(sm.decompose_centered(fq, ft, torch.zeros(64)).query_cells, sm.decompose(fq, ft).query_cells)

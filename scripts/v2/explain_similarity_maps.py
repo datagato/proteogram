@@ -9,9 +9,29 @@ it against the structural alignment from USalign.
 What it computes per pair
 -------------------------
 - Exact maps: a query map and a target map (each sums to the cosine) and the
-  query-cell x target-cell matrix, whose top entries are drawn as links ("this
-  query region matched that target region"). With --center_list, also centered
-  maps that remove what every protein shares (corpus mean embedding).
+  query-cell x target-cell matrix. With --center_list, also centered maps that
+  remove what every protein shares (corpus mean embedding): centered splits
+  q . (t - mu). Removing mu from both sides' cell features splits the centered
+  cosine cos(q - mu, t - mu) instead (centered_cos_total; pairs_file column
+  centered_rank says whether it ranks the target as the search does). Its
+  per-cell maps are the centered maps up to a constant, so they are not a
+  separate map; its cell x cell matrix is different and gives the "centered"
+  links. The exact maps
+  barely change with the target (most of the cosine is shared by any target),
+  so they read as "where the model looks in this protein", not "why it matches
+  this target". Two kinds of map answer the second question:
+    * contrastive (exact splits of a score difference):
+        contrast_decoy  cos(q, t) - cos(q, decoy): why the target beats the
+                        query's best-scoring protein from another fold
+                        (pairs_file columns query_decoy / target_decoy)
+        contrast_bg     cos(q, t) - mean cos(q, corpus) (--contrast_file, the
+                        mean of unit corpus embeddings)
+    * correspondence: each cell's strongest positive residual, where the
+      residual is the cell-pair matrix minus its rank-1 "core x core" part
+      (Decomposition.residual): how strongly that cell has one specific
+      partner on the other side. Pair-specific, but not a split of the score.
+- Links: the top entries of the residual matrix (--link_rank; "this query
+  region matched that target region"), drawn on the figure and in PyMOL.
 - Residue scores: each map is upsampled to the native L x L proteogram, the
   lower triangle's 180-degree rotation is undone, and pixel scores are summed
   per residue (upper = VdW + C-alpha distance, lower = electrostatics +
@@ -25,7 +45,24 @@ What it computes per pair
       contacts are both salient and easy to align);
     * link agreement: for the top cell-pair links, the fraction of the query
       region's aligned residues whose partners fall in the linked target
-      region, against the average over all target cells.
+      region, against the average over all target cells (link_base) and
+      against linking each query cell to the same grid cell of the target
+      (link_base_samecell; similar-length homologs line up by position).
+  Every residue map (exact, centered, contrast_*, correspondence) gets the
+  same tests, which a map must pass to be read as pair-specific:
+    * target-vs-decoy test (disc_auroc_<map>): the query is also aligned to
+      its decoy (query_decoy, its best-scoring protein from another fold).
+      Do the query residues aligned to the target but not the decoy score
+      above those aligned to the decoy but not the target? A map that ignores
+      the partner gives ~0.5. Contact count scored the same way
+      (disc_auroc_degree) is the baseline. disc_partial_<map> repeats the
+      test after removing the map's rank trend on contact count (> 0.5 =
+      information about the target beyond burial).
+    * baselines: residue AUROC of contact count (auroc_degree_*) and of
+      distance from the chain ends (auroc_termini_*), which mark the core
+      without looking at the target.
+    * swap_corr_<map>: correlation of the map with the same map computed
+      against the decoy (descriptive; near 1 means target-blind).
   Interpret the check on confidently aligned pairs (TM-score >= 0.5); for
   remote pairs the alignment itself is weak.
 - Faithfulness (--faithfulness): deletion / insertion curves, removing the
@@ -35,10 +72,15 @@ Outputs (--out_dir, default <proteograms_dir>/../evaluation/explain_runs/explain
 ---------------------------------------------------------------------------------------
 summary.tsv              one row per pair: cosine, alignment, all check metrics
 report.txt               console output, including means by SCOPe relation and TM-score
+                         and the map tests (target-vs-decoy test and contact-count baseline per map)
+map_tests.tsv            the map-test table, overall and per stratum
 run_info.json            command, arguments, model meta, git commit
-pairs/<q>__<t>/          maps.npz, residues_query.tsv, residues_target.tsv, links.tsv,
+pairs/<q>__<t>/          maps.npz, residues_query.tsv / residues_target.tsv (score = exact,
+                         score_<map> for the others), links.tsv,
                          figure.png (first --max_figures pairs), query/target PDBs with
-                         scores in the B-factor column (query superposed onto the target
+                         --display_map scores in the B-factor column (0..100, or -100..100 for the
+                         signed maps, which figure.png and PyMOL show blue below 0 and orange above;
+                         query superposed onto the target
                          when USalign ran), view_scores.pml / view_links.pml for PyMOL,
                          and pymol_scores.png / pymol_links.png when PyMOL is found.
 
@@ -62,7 +104,9 @@ Examples (from scripts/v2)
       --center_list ../data/.../heldout_family_eval_corpus_list_...lst --faithfulness
 
 PyMOL is optional and only run as a program (pymol -cq), so it is not a Python
-dependency. USalign defaults to ~/Documents/bin/USalign/USalign.
+dependency. USalign defaults to ~/Documents/bin/USalign/USalign, then USalign on
+PATH; the run stops if it is not found (--no_usalign to run without the
+structural checks).
 """
 
 import argparse
@@ -95,6 +139,13 @@ HEAT = LinearSegmentedColormap.from_list(
     'heat', [(0.98, 0.55, 0.30, 0.0), (0.98, 0.55, 0.30, 0.35), (1.0, 0.72, 0.45, 0.85)])
 SCORE_RAMP = ['#f2f1ee', '#f6dccf', '#f3c3ab', '#f0a985', '#ec8f62',
               '#e3743f', '#cf5d28', '#b04a1e', '#8c3a17', '#6b2c12']
+# Signed maps: blue (favours the decoy / average protein) - clear at 0 - orange.
+HEAT_SIGNED = LinearSegmentedColormap.from_list(
+    'heat_signed', [(0.16, 0.47, 0.84, 0.85), (0.16, 0.47, 0.84, 0.35), (1.0, 1.0, 1.0, 0.0),
+                    (0.98, 0.55, 0.30, 0.35), (1.0, 0.72, 0.45, 0.85)])
+# PyMOL steps for |B| above 10, 30, 50, 70, 90 (B scaled to -100..100), light to dark.
+NEG_RAMP = ['#d6e4f5', '#adc9eb', '#7faadf', '#4f88cf', '#2a63ad']
+POS_RAMP = ['#f6dccf', '#f0a985', '#e3743f', '#b04a1e', '#6b2c12']
 
 
 class Tee:
@@ -301,6 +352,83 @@ def link_agreement(links, regions_q, regions_t, partner_ok):
     return float(np.average(obs, weights=w)), float(np.average(base, weights=w))
 
 
+#: Residue maps tested in every run (those whose inputs are missing are skipped).
+MAPS = ('exact', 'centered', 'contrast_bg', 'contrast_decoy', 'correspondence')
+# Signed maps are drawn on a scale centred on 0 (blue negative, orange positive);
+# the others min to max.
+SIGNED_MAPS = ('centered', 'contrast_bg', 'contrast_decoy')
+MAP_LABELS = {'exact': 'Contribution to similarity (min to max)',
+              'centered': 'Contribution, corpus mean removed (per pixel)',
+              'contrast_bg': 'Contribution to cos(target) - mean cos(corpus) (per pixel)',
+              'contrast_decoy': 'Contribution to cos(target) - cos(decoy) (per pixel)',
+              'correspondence': 'Strength of a specific partner (min to max)'}
+
+
+def residue_score(cells, geom):
+    return sm.native_to_residues(sm.cells_to_native(cells, geom)).score
+
+
+def wilcoxon_p(x):
+    """Two-sided Wilcoxon signed-rank p (sign test if scipy is missing)."""
+    x = np.asarray(x, float)
+    x = x[np.isfinite(x) & (x != 0)]
+    if len(x) < 5:
+        return np.nan
+    try:
+        from scipy.stats import wilcoxon
+        return float(wilcoxon(x).pvalue)
+    except ImportError:
+        from math import comb
+        n, k = len(x), int((x > 0).sum())
+        tail = sum(comb(n, i) for i in range(min(k, n - k) + 1)) / 2 ** n
+        return float(min(1.0, 2 * tail))
+
+
+def remove_rank_trend(score, covariate):
+    """Rank of score minus its least-squares fit on the rank of covariate: what the
+    score says beyond a monotone-ish dependence on the covariate (contact count)."""
+    s = pd.Series(np.asarray(score, float)).rank().to_numpy()
+    c = pd.Series(np.asarray(covariate, float)).rank().to_numpy()
+    if c.std() == 0:
+        return s - s.mean()
+    return s - np.polyval(np.polyfit(c, s, 1), c)
+
+
+def map_test_table(df, maps):
+    """Per map (query side, medians):
+    auroc / vs_degree / p_degree: aligned-core AUROC and its margin over contact count;
+    disc / disc_gt05 / p_disc: target-vs-decoy AUROC (residues aligned to the target but
+        not the decoy vs the reverse), share of pairs > 0.5, Wilcoxon p against 0.5;
+    disc_vs_degree / p_disc_degree: the same margin over contact count scored that way;
+    partial / partial_gt05 / p_partial: the target-vs-decoy AUROC after removing the map's
+        rank trend on contact count (> 0.5 = information about the target beyond burial);
+    swap_corr: correlation of the map with the same map computed against the decoy."""
+    out = {}
+    for m in maps:
+        own = df.get(f'auroc_{m}_query')
+        if own is None or own.notna().sum() == 0:
+            continue
+        r = {'auroc': own.median()}
+        if 'auroc_degree_query' in df:
+            x = own - df.auroc_degree_query
+            r.update(vs_degree=x.median(), p_degree=wilcoxon_p(x))
+        disc = df.get(f'disc_auroc_{m}')
+        if disc is not None and disc.notna().any():
+            r.update(n_disc=int(disc.notna().sum()), disc=disc.median(), disc_gt05=(disc.dropna() > 0.5).mean(),
+                     p_disc=wilcoxon_p(disc - 0.5))
+            if 'disc_auroc_degree' in df:
+                x = disc - df.disc_auroc_degree
+                r.update(disc_vs_degree=x.median(), p_disc_degree=wilcoxon_p(x))
+        part = df.get(f'disc_partial_{m}')
+        if part is not None and part.notna().any():
+            r.update(partial=part.median(), partial_gt05=(part.dropna() > 0.5).mean(),
+                     p_partial=wilcoxon_p(part - 0.5))
+        if f'swap_corr_{m}' in df:
+            r['swap_corr'] = df[f'swap_corr_{m}'].median()
+        out[m] = r
+    return pd.DataFrame(out).T
+
+
 # ---------------------------------------------------------------------------
 # Figures and PyMOL
 # ---------------------------------------------------------------------------
@@ -320,12 +448,22 @@ def segments(mask):
     return '+'.join(out)
 
 
-def draw_proteogram(ax, native_img, native_map, title):
+def signed_limit(*maps):
+    """Symmetric colour limit shared by signed maps (1 if all are zero)."""
+    return max(float(np.abs(m).max()) for m in maps) or 1.0
+
+
+def draw_proteogram(ax, native_img, native_map, title, vlim=None):
+    """Proteogram in gray with the map on top: min to max, or centred on 0 within
+    +-vlim when vlim is given (signed maps)."""
     gray = native_img.astype(float).mean(axis=2) / 255.0
     ax.imshow(gray, cmap='gray', vmin=0, vmax=1, interpolation='nearest')
-    lo, hi = native_map.min(), native_map.max()
-    m = (native_map - lo) / (hi - lo) if hi > lo else np.zeros_like(native_map)
-    im = ax.imshow(m, cmap=HEAT, vmin=0, vmax=1, interpolation='bilinear')
+    if vlim is not None:
+        im = ax.imshow(native_map, cmap=HEAT_SIGNED, vmin=-vlim, vmax=vlim, interpolation='bilinear')
+    else:
+        lo, hi = native_map.min(), native_map.max()
+        m = (native_map - lo) / (hi - lo) if hi > lo else np.zeros_like(native_map)
+        im = ax.imshow(m, cmap=HEAT, vmin=0, vmax=1, interpolation='bilinear')
     L = gray.shape[0]
     ax.plot([0, L - 1], [0, L - 1], color='white', lw=0.6, ls=(0, (2, 2)), alpha=0.7)
     ax.text(0.98, 0.04, 'lower: elec + hydro', transform=ax.transAxes, ha='right',
@@ -339,17 +477,23 @@ def draw_proteogram(ax, native_img, native_map, title):
 
 
 def pair_figure(path, qid, tid, rel, d, nat_q, nat_t, map_q, map_t, links, reg_q, reg_t,
-                score_q, score_t, aln, annot, ok_q, ok_t):
+                score_q, score_t, aln, annot, ok_q, ok_t, map_label, signed=False):
     fig = plt.figure(figsize=(10, 9.2))
     gs = fig.add_gridspec(3, 3, height_ratios=[4.2, 1.3, 1.3], width_ratios=[1, 1, 0.04],
                           hspace=0.45, wspace=0.12)
     ax_q, ax_t = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])
     sccs = lambda s: annot.loc[s, 'SCOPeFamily'] if annot is not None and s in annot.index else ''
-    draw_proteogram(ax_q, nat_q, map_q, f'Query {qid}  {sccs(qid)}')
-    im = draw_proteogram(ax_t, nat_t, map_t, f'Target {tid}  {sccs(tid)}')
+    # Signed: one scale centred on 0 shared by both proteograms, in map units.
+    vlim = signed_limit(map_q, map_t) if signed else None
+    draw_proteogram(ax_q, nat_q, map_q, f'Query {qid}  {sccs(qid)}', vlim)
+    im = draw_proteogram(ax_t, nat_t, map_t, f'Target {tid}  {sccs(tid)}', vlim)
     cb = fig.colorbar(im, cax=fig.add_subplot(gs[0, 2]))
-    cb.set_label('Contribution to similarity (min to max)', fontsize=8)
+    cb.set_label(map_label + ('\norange raises it, blue lowers it' if signed else ''),
+                 fontsize=8)
     cb.ax.tick_params(labelsize=7)
+    if signed:
+        cb.formatter.set_powerlimits((-2, 2))
+        cb.update_ticks()
 
     handles = []
     for n, (a, b, val) in enumerate(links):
@@ -366,8 +510,9 @@ def pair_figure(path, qid, tid, rel, d, nat_q, nat_t, map_q, map_t, links, reg_q
                                        xyB=centers[1], coordsB='data', axesB=ax_t,
                                        color=col, lw=1.0, alpha=0.8))
         handles.append(Patch(color=col, label=f'{n + 1}: {reg_q[a].label()}  ↔  '
-                                              f'{reg_t[b].label()}  ({100 * val / d.cos:.2f}% '
-                                              f'of the score, lift {d.lift[a, b]:.2f})'))
+                                              f'{reg_t[b].label()}  ({100 * d.pair[a, b] / d.cos:.2f}% '
+                                              f'of the score, {d.lift[a, b]:.2f}x what the two '
+                                              f'cells\' overall strength predicts)'))
 
     for row, (sid, score, regs, cells, ok) in enumerate(
             ((qid, score_q, reg_q, [l[0] for l in links], ok_q),
@@ -380,13 +525,25 @@ def pair_figure(path, qid, tid, rel, d, nat_q, nat_t, map_q, map_t, links, reg_q
                 if seg:
                     s0, s1 = (int(v) for v in seg.split('-'))
                     ax.axvspan(s0 - 0.5, s1 + 0.5, color=LINK_COLORS[n % 4], alpha=0.15, lw=0)
-        lo, hi = score.min(), score.max()
-        ax.plot(x, (score - lo) / (hi - lo) if hi > lo else score * 0, color=INK, lw=1.0)
+        if signed:
+            # Scaled by the largest |score| of this protein, so 0 stays 0.
+            y = score / (np.abs(score).max() or 1.0)
+            ax.fill_between(x, 0, y, where=y >= 0, color=POS_RAMP[2], alpha=0.5, lw=0,
+                            interpolate=True)
+            ax.fill_between(x, 0, y, where=y < 0, color=NEG_RAMP[3], alpha=0.5, lw=0,
+                            interpolate=True)
+            ax.axhline(0, color=INK2, lw=0.6)
+            base, ylim, ylab = -1.1, (-1.2, 1.05), 'Score / max |score|'
+        else:
+            lo, hi = score.min(), score.max()
+            y = (score - lo) / (hi - lo) if hi > lo else score * 0
+            base, ylim, ylab = -0.08, (-0.15, 1.05), 'Score (min-max)'
+        ax.plot(x, y, color=INK, lw=1.0)
         if ok is not None:
-            ax.plot(x[ok], np.full(ok.sum(), -0.08), '|', color=INK2, ms=4, mew=0.6)
+            ax.plot(x[ok], np.full(ok.sum(), base), '|', color=INK2, ms=4, mew=0.6)
         ax.set_xlim(0.5, len(score) + 0.5)
-        ax.set_ylim(-0.15, 1.05)
-        ax.set_ylabel('Score (min-max)', fontsize=8)
+        ax.set_ylim(*ylim)
+        ax.set_ylabel(ylab, fontsize=8)
         ax.set_title(f'{"Query" if row == 1 else "Target"} {sid} per-residue score'
                      + ('  (ticks: aligned within 5 Å)' if ok is not None else ''),
                      fontsize=8, loc='left')
@@ -489,15 +646,36 @@ def channel_figure(path, qid, tid, rel, d, ch, gq, gt):
     plt.close(fig)
 
 
-def write_pymol(pair_dir, q_pdb, t_pdb, links, reg_q, reg_t, pymol_exe):
+def bfactor_scores(s, signed):
+    """B-factor column: score scaled to 0..100 (negatives as 0), or to -100..100 by the
+    largest |score| when signed, so 0 stays 0."""
+    s = np.asarray(s, float)
+    if not signed:
+        s = np.clip(s, 0, None)
+    top = np.abs(s).max()
+    return 100 * s / top if top > 0 else s
+
+
+def pymol_scores_script(signed):
+    """Colour commands for B-factors from bfactor_scores."""
+    rgb = lambda h: f'[{int(h[1:3], 16)}, {int(h[3:5], 16)}, {int(h[5:7], 16)}]'
+    if not signed:
+        return (''.join(f'set_color s{k}, {rgb(h)}\n' for k, h in enumerate(SCORE_RAMP))
+                + 'color s0, all\n'
+                + ''.join(f'color s{k}, b > {10 * k - 0.001:.3f}\n' for k in range(1, 10)))
+    out = f'set_color z0, {rgb(SCORE_RAMP[0])}\ncolor z0, all\n'
+    for k, (hn, hp) in enumerate(zip(NEG_RAMP, POS_RAMP), start=1):
+        out += (f'set_color n{k}, {rgb(hn)}\nset_color p{k}, {rgb(hp)}\n'
+                f'color n{k}, b < -{20 * k - 10}\ncolor p{k}, b > {20 * k - 10}\n')
+    return out
+
+
+def write_pymol(pair_dir, q_pdb, t_pdb, links, reg_q, reg_t, pymol_exe, signed=False):
     """Write view_scores.pml / view_links.pml and render PNGs if PyMOL is available."""
-    cols = ''.join(f'set_color s{k}, [{int(h[1:3], 16)}, {int(h[3:5], 16)}, {int(h[5:7], 16)}]\n'
-                   for k, h in enumerate(SCORE_RAMP))
     head = (f'load {os.path.basename(q_pdb)}, query\nload {os.path.basename(t_pdb)}, target\n'
             'hide everything\nshow cartoon\nbg_color white\nset grid_mode, 1\n'
             'set ray_opaque_background, 0\n')
-    scores = head + cols + 'color s0, all\n' + ''.join(
-        f'color s{k}, b > {10 * k - 0.001:.3f}\n' for k in range(1, 10)) + 'orient\n'
+    scores = head + pymol_scores_script(signed) + 'orient\n'
     lk = head + 'color grey80, all\n'
     # Links share residues; colour the weakest first so link 1 ends up on top.
     for n, (a, b, _) in reversed(list(enumerate(links))):
@@ -550,8 +728,18 @@ def main():
     p.add_argument('--center_list', help='IDs whose mean embedding centers the maps (e.g. the eval corpus).')
     p.add_argument('--center_file', help='Precomputed mean embedding (.pt), e.g. corpus_mean_embedding.pt '
                    'from select_explain_pairs.py; used instead of --center_list.')
-    p.add_argument('--usalign', default='~/Documents/bin/USalign/USalign')
-    p.add_argument('--no_usalign', action='store_true')
+    p.add_argument('--contrast_file', help='Mean of unit-length corpus embeddings (.pt), e.g. '
+                   'corpus_unit_mean_embedding.pt from select_explain_pairs.py; enables contrast_bg.')
+    p.add_argument('--link_rank', choices=['residual', 'contribution', 'centered'], default='residual',
+                   help='Matrix the drawn links are the top entries of (default residual: the '
+                        'cell-pair matrix minus its generic core x core part; centered: the cell-pair '
+                        'matrix of cos(q - mu, t - mu), needs --center_file).')
+    p.add_argument('--display_map', choices=MAPS, default='contrast_decoy',
+                   help='Map shown on figure.png and in the PyMOL B-factors (falls back to exact '
+                        'when its inputs are missing).')
+    p.add_argument('--usalign', default='~/Documents/bin/USalign/USalign',
+                   help='USalign path or command; the run stops if it is not found.')
+    p.add_argument('--no_usalign', action='store_true', help='Run without the structural checks.')
     p.add_argument('--pymol', default=None, help='PyMOL executable (default: found on PATH).')
     p.add_argument('--no_pymol', action='store_true')
     p.add_argument('--n_links', type=int, default=4, help='Links drawn per pair (distinct cells).')
@@ -572,6 +760,8 @@ def main():
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     p.add_argument('--seed', type=int, default=0)
     args = p.parse_args()
+    if args.link_rank == 'centered' and not (args.center_file or args.center_list):
+        sys.exit('--link_rank centered needs --center_file or --center_list.')
 
     cfg = read_yaml(args.config) if os.path.exists(args.config) else {}
     rel_to = lambda x: os.path.normpath(os.path.join(here, x)) if x and not os.path.isabs(x) else x
@@ -581,6 +771,16 @@ def main():
     annot_path = args.annot_file or rel_to(cfg.get('annot_file'))
     if not prot_dir or not os.path.isdir(prot_dir):
         sys.exit(f'Proteogram directory not found: {prot_dir}')
+    usalign = None
+    if not args.no_usalign:
+        # A path, a command on PATH, or (only if the default path is missing) USalign on PATH.
+        cand = os.path.expanduser(args.usalign)
+        usalign = cand if os.access(cand, os.X_OK) else shutil.which(args.usalign)
+        if not usalign and args.usalign == p.get_default('usalign'):
+            usalign = shutil.which('USalign')
+        if not usalign or not os.access(usalign, os.X_OK):
+            sys.exit(f'USalign not found ("{args.usalign}", nor USalign on PATH). Give its path with '
+                     '--usalign, or --no_usalign to run without the structural checks.')
 
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
     out_dir = args.out_dir or os.path.join(os.path.dirname(os.path.normpath(prot_dir)), 'evaluation',
@@ -599,15 +799,6 @@ def main():
     if not pairs:
         sys.exit('No pairs: give --pair, --pairs_file or --similarity_tsv.')
 
-    usalign = None
-    if not args.no_usalign:
-        # A path, a command on PATH, or (if the default path is missing) USalign on PATH.
-        cand = os.path.expanduser(args.usalign)
-        usalign = (cand if os.access(cand, os.X_OK) else shutil.which(args.usalign)
-                   or shutil.which('USalign') or cand)
-    if usalign and not os.access(usalign, os.X_OK):
-        print(f'USalign not found at {usalign}; structural checks skipped.')
-        usalign = None
     pymol = None if args.no_pymol else (args.pymol or shutil.which('pymol'))
 
     model, meta = sm.load_resnet18_checkpoint(args.model_file, args.device)
@@ -653,6 +844,21 @@ def main():
         center = torch.cat(embs).mean(0)
         print(f'Centering on the mean embedding of {len(ids)} proteograms from '
               f'{os.path.basename(args.center_list)}\n')
+    bg_unit = None
+    if args.contrast_file:
+        bg_unit = torch.load(args.contrast_file, map_location=args.device).double().reshape(-1)
+        print(f'contrast_bg against {os.path.basename(args.contrast_file)} '
+              f'(|mean of unit embeddings| = {float(bg_unit.norm()):.3f})\n')
+
+    def maybe_features(sid):
+        """layer4 features of a reference protein (decoy), or None."""
+        if not isinstance(sid, str) or not sid.strip() or sid == 'nan':
+            return None
+        try:
+            return features(norm_id(sid))[3]
+        except FileNotFoundError as e:
+            print(f'  reference {sid}: {e}')
+            return None
 
     finder = StructureFinder(struct_dir, prod_dir)
     rows, done = [], {}
@@ -671,6 +877,7 @@ def main():
             print(f'  {e}; skipped')
             continue
         d = sm.decompose(fq, ft, center)
+        dc = sm.decompose_centered(fq, ft, center) if center is not None else None
         check = float(torch.nn.functional.cosine_similarity(fq.double().mean((1, 2)),
                                                             ft.double().mean((1, 2)), dim=0))
         pair_dir = os.path.join(out_dir, 'pairs', f'{qid}__{tid}')
@@ -679,17 +886,53 @@ def main():
         map_q, map_t = sm.cells_to_native(d.query_cells, gq), sm.cells_to_native(d.target_cells, gt)
         res_q, res_t = sm.native_to_residues(map_q), sm.native_to_residues(map_t)
         reg_q, reg_t = sm.cell_regions(d.query_cells.shape, gq), sm.cell_regions(d.target_cells.shape, gt)
-        links = sm.top_links(d.pair, args.n_links)
+        R = d.residual
+        link_mats = {'residual': R, 'contribution': d.pair}
+        if dc is not None:
+            link_mats['centered'] = dc.pair                # cell pairs of cos(q - mu, t - mu)
+        links = sm.top_links(link_mats.get(args.link_rank, R), args.n_links)
         row = dict(query=qid, target=tid, relation=rel, cosine=d.cos,
                    decomposition_error=abs(d.pair.sum() - check), L_query=gq.L, L_target=gt.L,
-                   top_link_share=links[0][2] / d.cos if links else np.nan,
+                   top_link_share=d.pair[links[0][0], links[0][1]] / d.cos if links else np.nan,
                    top10_cell_share_query=np.sort(d.query_cells.ravel())[::-1][:10].sum() / d.cos)
         extra = {}
         if center is not None:
-            cq = sm.native_to_residues(sm.cells_to_native(d.query_centered, gq))
-            ct = sm.native_to_residues(sm.cells_to_native(d.target_centered, gt))
             extra = dict(query_centered=d.query_centered, target_centered=d.target_centered)
             row['centered_total'] = d.centered_total
+
+        # ---- the residue maps: (query cells, target cells) per map type
+        unit_mean = lambda f: sm.unit(f.double().mean((1, 2)))
+        q_hat, t_hat = unit_mean(fq), unit_mean(ft)
+        rid = norm_id(pmeta['query_decoy']) if isinstance(pmeta.get('query_decoy'), str) else None
+        f_rq, f_rt = (maybe_features(pmeta.get(k)) for k in ('query_decoy', 'target_decoy'))
+        cells = {'exact': (d.query_cells, d.target_cells), 'correspondence': d.correspondence()}
+        if center is not None:
+            cells['centered'] = (d.query_centered, d.target_centered)
+            row['centered_cos_total'] = dc.cos           # cos(q - mu, t - mu)
+        if bg_unit is not None:
+            cells['contrast_bg'] = (sm.split_against(fq, t_hat - bg_unit), sm.split_against(ft, q_hat - bg_unit))
+            row['contrast_bg_total'] = float(cells['contrast_bg'][0].sum())   # cos - mean cos(q, corpus)
+        if f_rq is not None and f_rt is not None:
+            cells['contrast_decoy'] = (sm.split_against(fq, t_hat - unit_mean(f_rq)),
+                                       sm.split_against(ft, q_hat - unit_mean(f_rt)))
+            row['contrast_decoy_total'] = float(cells['contrast_decoy'][0].sum())  # cos - cos(q, decoy)
+        rmaps = {m: (residue_score(c_q, gq), residue_score(c_t, gt)) for m, (c_q, c_t) in cells.items()}
+        # The same maps computed against the query's decoy instead of the target (query
+        # side), to see how much each map moves with the partner (swap_corr). Not for
+        # contrast_decoy, whose decoy version would be zero.
+        swap = {}
+        if f_rq is not None:
+            r_vec = f_rq.double().mean((1, 2))
+            swap = {'exact': sm.split_against(fq, sm.unit(r_vec)),
+                    'correspondence': sm.decompose(fq, f_rq).correspondence()[0]}
+            if 'centered' in cells:
+                swap['centered'] = sm.split_against(fq, (r_vec - center.double().reshape(-1)) / r_vec.norm())
+            if 'contrast_bg' in cells:
+                swap['contrast_bg'] = sm.split_against(fq, sm.unit(r_vec) - bg_unit)
+        disp = args.display_map if args.display_map in cells else 'exact'
+        disp_q, disp_t = sm.cells_to_native(cells[disp][0], gq), sm.cells_to_native(cells[disp][1], gt)
+        extra.update({f'{m}_{side}': c for m, (c_q, c_t) in cells.items()
+                      if m not in ('exact', 'centered') for side, c in (('query', c_q), ('target', c_t))})
 
         # ---- structure + alignment
         pres_q, kind_q = finder.residues(qid, gq.L)
@@ -722,18 +965,62 @@ def main():
             for side, P, mask in (('query', res_q.pairs, cons_q), ('target', res_t.pairs, cons_t)):
                 mt = mass_test(P, mask, args.n_null, rng)
                 row.update({f'contact_{k}_{side}': v for k, v in mt.items()})
-            if center is not None:
-                row['auroc_query_centered'] = auroc(cq.score, ok_q)
-                row['auroc_target_centered'] = auroc(ct.score, ok_t)
-            for how, score in (('contribution', d.pair), ('lift', d.lift)):
+            # Every map: own AUROC and the target-blind baselines.
+            term = lambda L: np.minimum(np.arange(L), L - 1 - np.arange(L))
+            deg_q = cq_map.sum(0) + cq_map.sum(1)
+            row.update(auroc_degree_query=auroc(deg_q, ok_q),
+                       auroc_degree_target=auroc(ct_map.sum(0) + ct_map.sum(1), ok_t),
+                       auroc_termini_query=auroc(term(gq.L), ok_q),
+                       auroc_termini_target=auroc(term(gt.L), ok_t))
+            for m, (s_q, s_t) in rmaps.items():
+                row[f'auroc_{m}_query'], row[f'auroc_{m}_target'] = auroc(s_q, ok_q), auroc(s_t, ok_t)
+            for m, c in swap.items():
+                row[f'swap_corr_{m}'] = float(np.corrcoef(rmaps[m][0], residue_score(c, gq))[0, 1])
+            # Target-vs-decoy test: align the query to its decoy too, and ask whether each
+            # map ranks the query residues aligned to the target but not the decoy above
+            # those aligned to the decoy but not the target. A map that ignores the target
+            # has no reason to (~0.5); contact count is scored the same way.
+            pres_r = finder.residues(rid, features(rid)[2].L)[0] if rid and f_rq is not None else None
+            if pres_r is not None:
+                r_pdb = os.path.join(pair_dir, 'decoy.pdb')
+                ua.write_indexed_pdb(pres_r, r_pdb)
+                try:
+                    aln_r = ua.run_usalign(usalign, q_pdb, r_pdb, os.path.join(pair_dir, 'decoy_alignment'),
+                                           gq.L, len(pres_r))
+                except Exception as e:
+                    aln_r = None
+                    print(f'  USalign (decoy): {e}')
+                if aln_r is not None:
+                    ok_r = (aln_r.partner >= 0) & aln_r.close
+                    only_t, only_r = ok_q & ~ok_r, ok_r & ~ok_q
+                    sel = only_t | only_r
+                    row.update(tm_query_decoy=aln_r.tm1, n_target_only=int(only_t.sum()),
+                               n_decoy_only=int(only_r.sum()))
+                    if only_t.sum() >= 3 and only_r.sum() >= 3:
+                        row['disc_auroc_degree'] = auroc(deg_q[sel], only_t[sel])
+                        for m, (s_q, _) in rmaps.items():
+                            row[f'disc_auroc_{m}'] = auroc(s_q[sel], only_t[sel])
+                            # Burial-controlled: the same test on what the map says beyond
+                            # contact count (rank residual within the discriminating residues).
+                            row[f'disc_partial_{m}'] = auroc(remove_rank_trend(s_q[sel], deg_q[sel]),
+                                                             only_t[sel])
+            for how, score in [('contribution', d.pair), ('lift', d.lift), ('residual', R)] + (
+                    [('centered', dc.pair)] if dc is not None else []):
                 o, b = link_agreement(sm.top_links(score, args.stat_links), reg_q, reg_t, partner_q)
                 row[f'link_agree_{how}'], row[f'link_base_{how}'] = o, b
-        # Scores (0-100, per protein) in the B-factor column; query superposed when aligned.
+            if len(reg_q) == len(reg_t):
+                # Same-position baseline: each residual link's query cell linked to the
+                # same grid cell of the target.
+                same = [(a, a, v) for a, _, v in sm.top_links(R, args.stat_links)]
+                row['link_base_samecell'] = link_agreement(same, reg_q, reg_t, partner_q)[0]
+        # --display_map scores in the B-factor column (0..100 per protein, or -100..100
+        # for signed maps); query superposed when aligned.
+        signed = disp in SIGNED_MAPS
         if pres_q is not None:
-            ua.write_indexed_pdb(pres_q, q_pdb, 100 * res_q.score / res_q.score.max(),
+            ua.write_indexed_pdb(pres_q, q_pdb, bfactor_scores(rmaps[disp][0], signed),
                                  rotation=aln.rotation if aln is not None else None)
         if pres_t is not None:
-            ua.write_indexed_pdb(pres_t, t_pdb, 100 * res_t.score / res_t.score.max())
+            ua.write_indexed_pdb(pres_t, t_pdb, bfactor_scores(rmaps[disp][1], signed))
 
         # ---- faithfulness
         if args.faithfulness:
@@ -790,6 +1077,9 @@ def main():
             df = pd.DataFrame({'row': np.arange(1, len(res.score) + 1), 'score': res.score,
                                'score_upper': res.score_upper, 'score_lower': res.score_lower,
                                'share_of_cosine': res.score / d.cos})
+            for m, scores in rmaps.items():
+                if m != 'exact':
+                    df[f'score_{m}'] = scores[0 if side == 'query' else 1]
             if ch is not None:
                 for k, (name, _, _) in enumerate(sm.CHANNELS):
                     df[f'ch_{name}'] = ch['q_res' if side == 'query' else 't_res'][k]
@@ -802,11 +1092,14 @@ def main():
                     df['partner_row'] = np.where(ok_q, aln.partner + 1, 0)
             df.to_csv(os.path.join(pair_dir, f'residues_{side}.tsv'), sep='\t', index=False,
                       float_format='%.6g')
-        link_rows = [dict(link=n + 1, query_cell=a, target_cell=b, contribution=v,
-                          share_of_cosine=v / d.cos, lift=d.lift[a, b],
+        lift = d.lift
+        link_rows = [dict(link=n + 1, ranked_by=args.link_rank, query_cell=a, target_cell=b,
+                          contribution=d.pair[a, b], share_of_cosine=d.pair[a, b] / d.cos,
+                          residual=R[a, b], lift=lift[a, b],
+                          centered=dc.pair[a, b] if dc is not None else np.nan,
                           query_region=reg_q[a].label(), target_region=reg_t[b].label(),
                           query_resi=segments(reg_q[a].residues), target_resi=segments(reg_t[b].residues))
-                     for n, (a, b, v) in enumerate(links)]
+                     for n, (a, b, _) in enumerate(links)]
         if ch is not None:
             for r, phis in zip(link_rows, ch['links']):
                 tot = phis.sum()
@@ -816,10 +1109,10 @@ def main():
             os.path.join(pair_dir, 'links.tsv'), sep='\t', index=False, float_format='%.6g')
         if n_pair <= args.max_figures:
             pair_figure(os.path.join(pair_dir, 'figure.png'), qid, tid, rel, d, nat_q, nat_t,
-                        map_q, map_t, links, reg_q, reg_t, res_q.score, res_t.score, aln, annot,
-                        ok_q, ok_t)
+                        disp_q, disp_t, links, reg_q, reg_t, rmaps[disp][0], rmaps[disp][1], aln, annot,
+                        ok_q, ok_t, MAP_LABELS[disp], signed=signed)
             if pres_q is not None and pres_t is not None:
-                write_pymol(pair_dir, q_pdb, t_pdb, links, reg_q, reg_t, pymol)
+                write_pymol(pair_dir, q_pdb, t_pdb, links, reg_q, reg_t, pymol, signed=signed)
             if ch is not None:
                 channel_figure(os.path.join(pair_dir, 'channels.png'), qid, tid, rel, d, ch, gq, gt)
         msg = f'  cos {d.cos:.4f} (split error {row["decomposition_error"]:.1e})'
@@ -843,8 +1136,10 @@ def main():
     print(f'\n{len(summary)} pairs. Max split error {summary.decomposition_error.max():.1e} '
           '(cell-pair contributions vs the search cosine).')
     cols = [c for c in ['cosine'] + [f'ch_share_{n}_query' for n, _, _ in sm.CHANNELS] + ['auroc_query', 'auroc_target', 'contact_enrichment_query',
-                        'contact_enrichment_target', 'link_agree_contribution', 'link_base_contribution',
-                        'link_agree_lift', 'link_base_lift', 'deletion_auc_exact', 'deletion_auc_random',
+                        'contact_enrichment_target', 'link_agree_residual', 'link_base_residual',
+                        'link_base_samecell', 'link_agree_contribution', 'link_base_contribution',
+                        'link_agree_lift', 'link_base_lift', 'link_agree_centered', 'link_base_centered',
+                        'deletion_auc_exact', 'deletion_auc_random',
                         'insertion_auc_exact', 'insertion_auc_random'] if c in summary]
     if 'tm_query' in summary:
         summary['tm_bin'] = np.where(summary[['tm_query', 'tm_target']].max(axis=1) >= 0.5,
@@ -874,7 +1169,52 @@ def main():
             print(f'\nMeans by {g}:\n{t.T.to_string()}')
     print('\nReading: AUROC > 0.5 and enrichment > 1 mean high-scoring residues / pairs sit in the '
           'aligned core more than chance; link_agree > link_base means links point at aligned '
-          'regions; deletion AUC below random means the top cells matter to the score.')
+          'regions (link_base_samecell: linking each cell to the same grid cell); deletion AUC '
+          'below random means the top cells matter to the score.')
+
+    if 'auroc_degree_query' in summary:
+        groups_mt = [('ALL', summary)]
+        if 'stratum' in summary:
+            groups_mt += list(summary.groupby('stratum'))
+        print('\nMap tests (query side, medians).'
+              '\n  auroc: aligned-core AUROC; vs_degree: margin over contact count (target-blind).'
+              '\n  disc: target-vs-decoy AUROC: do residues aligned to the target but not to the decoy'
+              ' (the query\'s best-scoring other-fold protein) score above those aligned to the decoy'
+              ' but not the target? 0.5 = the map ignores which partner it is explaining.'
+              '\n  A map is pair-specific when disc > 0.5 (small p_disc) and beats contact count'
+              ' scored the same way (disc_vs_degree > 0, small p_disc_degree).'
+              '\n  partial: disc after removing the map\'s rank trend on contact count; > 0.5 (small'
+              ' p_partial) = the map knows something about the target beyond burial.'
+              '\n  swap_corr: correlation with the same map computed against the decoy (near 1 = target-blind).'
+              f'\n  Termini baseline AUROC (median, all pairs): {summary.auroc_termini_query.median():.3f}')
+        tables = []
+        with pd.option_context('display.width', 200, 'display.max_columns', 30):
+            for name, g in groups_mt:
+                t = map_test_table(g, MAPS)
+                if len(t):
+                    print(f'\n{name} (n={len(g)}, contact-count AUROC {g.auroc_degree_query.median():.3f}):\n'
+                          f'{t.to_string(float_format=lambda v: f"{v:.3g}")}')
+                    tables.append(t.rename_axis('map').reset_index().assign(group=name, n=len(g)))
+        if tables:
+            pd.concat(tables).to_csv(os.path.join(out_dir, 'map_tests.tsv'), sep='\t', index=False,
+                                     float_format='%.6g')
+        if 'link_agree_residual' in summary:
+            x = summary.link_agree_residual - summary.get('link_base_samecell', np.nan)
+            y = summary.link_agree_residual - summary.link_base_residual
+            print(f'\nResidual links vs same-cell baseline: {x.mean():+.3f} (better in {(x.dropna() > 0).mean():.2f}, '
+                  f'p={wilcoxon_p(x):.1e}); vs random target cell: {y.mean():+.3f} (p={wilcoxon_p(y):.1e})')
+        if 'link_agree_centered' in summary:
+            groups_l = [('ALL', summary)] + (list(summary.groupby('stratum')) if 'stratum' in summary else [])
+            print('\nCentered links (top entries of the cos(q - mu, t - mu) cell-pair matrix) vs residual links:')
+            for name, g in groups_l:
+                z = g.link_agree_centered - g.link_agree_residual
+                print(f'  {name:20s} n={len(g):3d}  centered {g.link_agree_centered.mean():.3f}  residual '
+                      f'{g.link_agree_residual.mean():.3f}  difference {z.mean():+.3f} (p={wilcoxon_p(z):.1e})')
+            if 'centered_rank' in summary and 'search_rank' in summary:
+                same = summary.centered_rank == summary.search_rank
+                print(f'  The centered cosine ranks the target as the search does for {same.mean():.2f} of pairs'
+                      f' (centered_rank vs search_rank); centered links on those pairs: '
+                      f'{summary.link_agree_centered[same].mean():.3f}, residual {summary.link_agree_residual[same].mean():.3f}')
 
     with open(os.path.join(out_dir, 'run_info.json'), 'w') as f:
         json.dump({'started': started.isoformat(timespec='seconds'),

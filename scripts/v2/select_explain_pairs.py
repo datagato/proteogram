@@ -19,9 +19,20 @@ evaluate_methods_v2.py:
   novel_superfamily   novel-superfamily queries (superfamily absent from
                       training) -> their top-1 hit
 
+Each pair also gets the references explain_similarity_maps.py uses for its
+contrastive maps and target-vs-decoy test: query_decoy / target_decoy (each
+side's highest-ranked corpus member from another fold, other than the pair's
+partner). centered_cosine / centered_rank give the pair's cos(q - mu, t - mu)
+(mu = corpus mean embedding) and the target's rank under it: the centered_cos
+map splits that score, so read it only where centered_rank is close to
+search_rank.
+
 Outputs in --out_dir: pairs.tsv (query, target, stratum, relation, ...; the
-aligner-miss cases come first so they get figures), corpus_ids.lst and
-corpus_mean_embedding.pt (for --center_file), and ranked_check.txt.
+aligner-miss cases come first so they get figures), corpus_ids.lst,
+corpus_mean_embedding.pt (for --center_file), corpus_unit_mean_embedding.pt
+(mean of unit-length embeddings, for --contrast_file), ranked_check.txt, and
+candidates.tsv (every query's first hit outside its superfamily, same columns
+as pairs.tsv, for scripts/utilities/select_case_studies.py).
 
 Example (from scripts/v2):
   python select_explain_pairs.py --model_file MODEL.pt \\
@@ -175,9 +186,57 @@ def main():
     out = pd.concat(picks, ignore_index=True)
     out['priority'] = out.aligners_miss_fold & (out.stratum == 'fold_remote')
     out = out.sort_values(['priority', 'stratum'], ascending=[False, True], kind='stable')
+
+    # ---- references for the contrastive maps and the target-vs-decoy test
+    # query_decoy: the query's highest-ranked corpus member from another fold (a hard
+    # negative; not the target). target_decoy: the same for the target (not the query).
+    # centered_cosine: cos(q - mu, t - mu), a different score from the search cosine;
+    # centered_rank: where it ranks the target.
+    Ec = torch.nn.functional.normalize(E.double() - E.double().mean(0), dim=1)
+    Sc = (Ec @ Ec.T).numpy()
+    np.fill_diagonal(Sc, -np.inf)
+
+    def decoy(i, avoid):
+        for j in order[i]:
+            if fold[j] != fold[i] and j != avoid and np.isfinite(S[i, j]):
+                return j
+        return None
+
+    def references(df):
+        refs = []
+        for q, t in zip(df['query'], df['target']):
+            i, j = idx[q], idx[t]
+            dq, dt = decoy(i, j), decoy(j, i)
+            refs.append(dict(query_decoy=ids[dq] if dq is not None else '',
+                             query_decoy_cosine=S[i, dq] if dq is not None else np.nan,
+                             target_decoy=ids[dt] if dt is not None else '',
+                             target_decoy_cosine=S[j, dt] if dt is not None else np.nan,
+                             centered_cosine=Sc[i, j],
+                             centered_rank=int((Sc[i] > Sc[i, j]).sum()) + 1))
+        return pd.concat([df.reset_index(drop=True), pd.DataFrame(refs)], axis=1)
+
+    out = references(out)
+    oc = np.argsort(-Sc, axis=1, kind='stable')
+    msg = (f'Centered cosine vs search ranking (whole corpus): same top-1 for '
+           f'{(oc[:, 0] == order[:, 0]).mean():.3f} of queries, top-10 overlap '
+           f'{np.mean([len(set(oc[i, :10]) & set(order[i, :10])) / 10 for i in range(len(ids))]):.3f}; '
+           f'selected pairs with the same target rank: {(out.centered_rank == out.search_rank).mean():.3f}')
+    print(msg)
+    with open(os.path.join(args.out_dir, 'ranked_check.txt'), 'a') as f:
+        f.write(msg + '\n')
+    torch.save(En.mean(0).float(), os.path.join(args.out_dir, 'corpus_unit_mean_embedding.pt'))
+
     cols = ['query', 'target', 'stratum', 'relation', 'query_type', 'search_rank', 'search_cosine',
-            'aligners_miss_fold'] + [f'{m}_rp1_fold' for m in ALIGNERS]
+            'aligners_miss_fold'] + [f'{m}_rp1_fold' for m in ALIGNERS] + [
+            'query_decoy', 'query_decoy_cosine', 'target_decoy', 'target_decoy_cosine',
+            'centered_cosine', 'centered_rank']
     out[cols].to_csv(os.path.join(args.out_dir, 'pairs.tsv'), sep='\t', index=False, float_format='%.6g')
+    # Every query's first hit outside its superfamily (not sampled), for
+    # scripts/utilities/select_case_studies.py.
+    rf = references(cand[cand.kind == 'remote_fold'].assign(
+        stratum=lambda d: np.where(d.relation == 'fold', 'fold_remote', 'fold_remote_miss')))
+    rf[cols].to_csv(os.path.join(args.out_dir, 'candidates.tsv'), sep='\t', index=False,
+                    float_format='%.6g')
 
     print(f'\nFirst hit outside the query\'s superfamily is in the same fold for {len(fr)} of '
           f'{int((cand.kind == "remote_fold").sum())} queries; all three aligners miss {len(must)} of those.')
