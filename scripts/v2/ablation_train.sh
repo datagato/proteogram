@@ -21,6 +21,12 @@
 # written to train_logs/ablation_summary.tsv, which ablation_eval.sh reads.
 #
 # Run from anywhere; paths are relative to scripts/v2. Options (environment):
+#   MODEL_DIR=...    where models, test/train lists and loss curves are saved
+#                    (default: $DATA/ablation_models). The trainer saves next to
+#                    the folder --data_dir names, so --data_dir points at a
+#                    proteograms_v2 symlink inside MODEL_DIR.
+#   SRC_IMAGES=...   images that symlink points at (default:
+#                    $DATA/new_experiment_diff-mean/proteograms_v2)
 #   SEEDS="0"        seeds to train (e.g. "0 1 2" to match the full model's three)
 #   CHANNELS="..."   channels to leave out (default: all six)
 #   DRY_RUN=1        print the commands without running them
@@ -39,7 +45,7 @@ cd "$(dirname "$0")" || exit 1
 PYTHON=${PYTHON:-python}
 SEEDS=${SEEDS:-0}
 CHANNELS=${CHANNELS:-"vdw_attractive vdw_repulsive distance elec_attractive elec_repulsive hydrophobicity"}
-LOG_DIR=train_logs
+LOG_DIR=ablation_logs
 LOG_PREFIX=cg_resnet_ce-loss_aux-heads--ablation
 SUMMARY=$LOG_DIR/ablation_summary.tsv
 
@@ -49,13 +55,17 @@ TRAIN_LIST=$DATA/heldout_family_train_list_${SPLIT}_min_train20.lst
 VAL_LIST=$DATA/heldout_family_val_list_${SPLIT}.lst
 TEST_LIST=$DATA/heldout_family_test_list_${SPLIT}.lst
 TSV=../data/annot_files/ProteogramData_RCSB_PDBe_AnnotationsLookup_scope2.08_all_40_pdb_filtered_cg_Chains-2.tsv
+MODEL_DIR=${MODEL_DIR:-$DATA/ablation_models}
+# Images to train on (linked as MODEL_DIR/proteograms_v2). Default: the
+# diff-mean proteograms; the old layout is $DATA/proteograms_v2.
+SRC_IMAGES=${SRC_IMAGES:-$DATA/new_experiment_diff-mean/proteograms_v2}
 
 # Run 3's configuration (see tune_min_train20.sh).
 FIXED_ARGS=(
   --model resnet18 --loss ce --level superfamily
   --max_image_size 500 --input_size 500 --resize
   --patience 10 --epochs 200
-  --data_dir "$DATA/proteograms_v2/"
+  --data_dir "$MODEL_DIR/proteograms_v2/"
   --train_list "$TRAIN_LIST" --val_list "$VAL_LIST" --test_list "$TEST_LIST"
   --tsv_file "$TSV" --exclude_classes "h,i,j,k,l"
   --aux_heads fold,class --aux_weights 1.0,0.25
@@ -68,6 +78,15 @@ if [ -z "$DRY_RUN" ] && [ -z "$SUMMARY_ONLY" ]; then
   for f in "$TRAIN_LIST" "$VAL_LIST" "$TEST_LIST" "$TSV"; do
     [ -f "$f" ] || { echo "Missing input: $f" >&2; exit 1; }
   done
+  # Outputs go next to --data_dir, so give MODEL_DIR a link to the real proteograms.
+  mkdir -p "$MODEL_DIR"
+  link=$MODEL_DIR/proteograms_v2
+  if [ -e "$link" ] && [ ! -L "$link" ]; then
+    echo "$link exists and is not a symlink; choose another MODEL_DIR." >&2; exit 1
+  fi
+  src=$(cd "$SRC_IMAGES" 2>/dev/null && pwd) || { echo "Missing image folder: $SRC_IMAGES" >&2; exit 1; }
+  ln -sfn "$src" "$link" || exit 1
+  echo "Training images: $link -> $src"
 fi
 mkdir -p "$LOG_DIR"
 

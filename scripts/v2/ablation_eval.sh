@@ -18,7 +18,7 @@
 # Steps 2-3 are skipped for a model whose eval already exists (FORCE=1 redoes them).
 #
 # Run from anywhere; paths are relative to scripts/v2. Options (environment):
-#   SUMMARY=train_logs/ablation_summary.tsv
+#   SUMMARY=ablation_logs/ablation_summary.tsv
 #   BASE_CONFIG=...    config to copy (default: run 3's eval copy)
 #   REFERENCE="0:eval_... 1:eval_... 2:eval_..."   full-model evals (seed:folder in eval_runs/)
 #   BOOTSTRAP=0        1 adds evaluate_methods_v2.py --bootstrap (Proteogram vs aligners;
@@ -39,9 +39,13 @@ cd "$(dirname "$0")" || exit 1
 PYTHON=${PYTHON:-python}
 DATA=../data/cdhits_protein_lists/scope2.08_all_40_pdb_filtered_cg
 EVAL_RUNS=$DATA/evaluation/eval_runs
-SUMMARY=${SUMMARY:-train_logs/ablation_summary.tsv}
-BASE_CONFIG=${BASE_CONFIG:-$EVAL_RUNS/eval_20261125-225516_superfamily_k10/config.yml}
-REFERENCE=${REFERENCE:-"0:eval_20261125-225516_superfamily_k10 1:eval_20261126-002519_superfamily_k10 2:eval_20261126-010935_superfamily_k10"}
+SUMMARY=${SUMMARY:-ablation_logs/ablation_summary.tsv}
+# Diff-mean full models (new_experiment_diff-mean images). BASE_CONFIG also sets
+# all_proteograms_dir, i.e. which images are searched. Folder times are not in
+# seed order: 154123 = seed 0, 143907 = seed 1, 164228 = seed 2.
+# Old layout (run 3): eval_20261125-225516 / eval_20261126-002519 / eval_20261126-010935.
+BASE_CONFIG=${BASE_CONFIG:-$EVAL_RUNS/eval_20261201-154123_superfamily_k10/config.yml}
+REFERENCE=${REFERENCE:-"0:eval_20261201-154123_superfamily_k10 1:eval_20261201-143907_superfamily_k10 2:eval_20261201-164228_superfamily_k10"}
 SPLIT=level-superfamily_holdout-family_seed0_max_image_size500_clean_blast0.001_eval_min_train20_ood-superfamily0.3
 TRAIN_LIST=$DATA/heldout_family_train_list_${SPLIT}_min_train20.lst
 QUERY_TYPES=$DATA/heldout_family_query_types_${SPLIT}.tsv

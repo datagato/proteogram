@@ -313,15 +313,18 @@ class ProteogramV2:
     def calc_dist_matrix(self):
         """Calculate the C-alpha distance matrix for the chain.
 
-        Computes pairwise distances between all C-alpha atoms in the chain.
-        Only the upper triangle of the matrix is populated; the lower triangle
-        contains zeros.
+        Computes pairwise distances between the C-alpha atoms of the residues
+        in self.sequence (allowed residue names with a CA), so row i matches
+        sequence[i]. Residues outside the allowed list (e.g. UNK, ABA) are
+        skipped, as in the sequence and the MD maps. Only the upper triangle of
+        the matrix is populated; the lower triangle contains zeros.
 
         Returns:
-            numpy.ndarray: A symmetric matrix of shape (n_residues, n_residues)
+            numpy.ndarray: A matrix of shape (len(sequence), len(sequence))
                 containing C-alpha distances in Angstroms.
         """
-        ca_atoms = [res["CA"] for res in self.chain if "CA" in res]
+        ca_atoms = [res["CA"] for res in self.chain
+                    if res.resname in self.allowed_amino_acids and "CA" in res]
         n_residues = len(ca_atoms)
         distogram = np.zeros((n_residues, n_residues), dtype=np.float64)
         for i in range(n_residues):
