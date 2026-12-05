@@ -40,11 +40,15 @@ import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
 
+# Channel keys are the --drop_channels names, which still use the old layout's
+# names. In the diff-mean images (new_experiment_diff-mean) upper blue
+# ('distance') holds the hydrophobicity difference |h_i - h_j| and lower blue
+# ('hydrophobicity') the hydrophobicity mean (h_i + h_j)/2, so only the labels change.
 CHANNELS = ['vdw_attractive', 'vdw_repulsive', 'distance', 'elec_attractive', 'elec_repulsive',
             'hydrophobicity']
 LABELS = {'full': 'Full model', 'vdw_attractive': 'VdW attractive', 'vdw_repulsive': 'VdW repulsive',
-          'distance': 'Cα distance', 'elec_attractive': 'Elec. attractive',
-          'elec_repulsive': 'Elec. repulsive', 'hydrophobicity': 'Hydrophobicity'}
+          'distance': 'Hydrophobicity diff.', 'elec_attractive': 'Elec. attractive',
+          'elec_repulsive': 'Elec. repulsive', 'hydrophobicity': 'Hydrophobicity mean'}
 # Same channel colours as explain_similarity_maps.py; the full model is neutral.
 COLORS = {'full': '#52514e', 'vdw_attractive': '#2a78d6', 'vdw_repulsive': '#eb6834',
           'distance': '#1baf7a', 'elec_attractive': '#eda100', 'elec_repulsive': '#e87ba4',

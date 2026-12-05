@@ -34,8 +34,8 @@ What it computes per pair
   region matched that target region"), drawn on the figure and in PyMOL.
 - Residue scores: each map is upsampled to the native L x L proteogram, the
   lower triangle's 180-degree rotation is undone, and pixel scores are summed
-  per residue (upper = VdW + C-alpha distance, lower = electrostatics +
-  hydrophobicity).
+  per residue (upper = VdW + hydrophobicity difference, lower =
+  electrostatics + hydrophobicity mean; diff-mean images, see CHANNEL_LABELS).
 - Structural check (needs USalign and the .ent structures):
     * residue AUROC: do high-scoring residues fall in the USalign-superposed
       core (aligned pairs within 5 A)?
@@ -466,9 +466,9 @@ def draw_proteogram(ax, native_img, native_map, title, vlim=None):
         im = ax.imshow(m, cmap=HEAT, vmin=0, vmax=1, interpolation='bilinear')
     L = gray.shape[0]
     ax.plot([0, L - 1], [0, L - 1], color='white', lw=0.6, ls=(0, (2, 2)), alpha=0.7)
-    ax.text(0.98, 0.04, 'lower: elec + hydro', transform=ax.transAxes, ha='right',
+    ax.text(0.98, 0.04, 'lower: elec + hydro mean', transform=ax.transAxes, ha='right',
             fontsize=7, color='white')
-    ax.text(0.02, 0.96, 'upper: VdW + distance', transform=ax.transAxes, ha='left', va='top',
+    ax.text(0.02, 0.96, 'upper: VdW + hydro diff', transform=ax.transAxes, ha='left', va='top',
             fontsize=7, color='white')
     ax.set_title(title, fontsize=9, loc='left')
     ax.set_xticks([])
@@ -565,8 +565,12 @@ def pair_figure(path, qid, tid, rel, d, nat_q, nat_t, map_q, map_t, links, reg_q
 
 
 CHANNEL_COLORS = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300']
-CHANNEL_LABELS = ['VdW attractive', 'VdW repulsive', 'Cα distance',
-                  'Elec. attractive', 'Elec. repulsive', 'Hydrophobicity']
+# Display labels for sm.CHANNELS, in that order. The internal names still use the
+# old layout ('distance', 'hydrophobicity'); in the diff-mean images
+# (new_experiment_diff-mean) upper blue holds the hydrophobicity difference
+# |h_i - h_j| and lower blue the hydrophobicity mean (h_i + h_j)/2.
+CHANNEL_LABELS = ['VdW attractive', 'VdW repulsive', 'Hydrophobicity diff.',
+                  'Elec. attractive', 'Elec. repulsive', 'Hydrophobicity mean']
 DIVERGE = LinearSegmentedColormap.from_list('div', ['#2a78d6', '#f2f1ee', '#eb6834'])
 
 

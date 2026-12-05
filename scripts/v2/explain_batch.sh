@@ -59,9 +59,9 @@ cd "$(dirname "$0")" || exit 1
 
 PYTHON=${PYTHON:-python}
 DATA=../data/cdhits_protein_lists/scope2.08_all_40_pdb_filtered_cg
-MODEL=${MODEL:-$DATA/proteogram_model_resnet18_lr0.001_bs32_e42_seed0_max_image_size500_input500_resize_min_train20_level-superfamily_lossce_aux-fold1-class0.25_es-rsf10_acc67.6.pt}
-EVAL_DIR=${EVAL_DIR:-$DATA/evaluation/eval_runs/eval_20261125-225516_superfamily_k10}
-TAG=${TAG:-run3}
+MODEL=${MODEL:-$DATA/new_experiment_diff-mean/proteogram_model_resnet18_lr0.001_bs32_e46_seed1_max_image_size500_input500_resize_min_train20_level-superfamily_lossce_aux-fold1-class0.25_es-rsf10_acc76.6.pt}
+EVAL_DIR=${EVAL_DIR:-$DATA/evaluation/eval_runs/eval_20261201-143907_superfamily_k10}
+TAG=${TAG:-new_experiment_diff-mean_seed1}
 N=${N:-100}
 FAITHFULNESS=${FAITHFULNESS:-1}
 CHANNELS=${CHANNELS:-1}
