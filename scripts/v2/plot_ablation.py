@@ -53,6 +53,16 @@ LABELS = {'full': 'Full model', 'vdw_attractive': 'VdW attractive', 'vdw_repulsi
 COLORS = {'full': '#52514e', 'vdw_attractive': '#2a78d6', 'vdw_repulsive': '#eb6834',
           'distance': '#1baf7a', 'elec_attractive': '#eda100', 'elec_repulsive': '#e87ba4',
           'hydrophobicity': '#008300'}
+# Group ablations (several channels blanked at once, --drop_channels a,b,...).
+# Keys list the channels in CHANNELS order, as ablation_train.sh passes them.
+GROUPS = {
+    'vdw_attractive,vdw_repulsive,elec_attractive,elec_repulsive':
+        ('All 4 energies (hydrophobicity only)', '#7a5195'),
+    'distance,hydrophobicity': ('Both hydrophobicity (energies only)', '#9c6b30'),
+}
+for _k, (_label, _color) in GROUPS.items():
+    LABELS[_k], COLORS[_k] = _label, _color
+VARIANTS = ['full'] + CHANNELS + list(GROUPS)
 INK, INK2, GRID = '#0b0b0b', '#52514e', '#e4e3df'
 METRICS = {'rcpatk_superfamily': 'Remote cP@10, superfamily', 'rcpatk_fold': 'Remote cP@10, fold',
            'rp1_superfamily': 'Remote P@1, superfamily', 'rp1_fold': 'Remote P@1, fold'}
@@ -78,7 +88,11 @@ def per_sf(eval_dir, subset, method='Proteogram'):
 
 
 def channel_of(variant):
-    return 'full' if variant == 'full' else variant.replace('drop-', '')
+    """'drop-a,b' -> 'a,b' with the channels in CHANNELS order (so group keys match GROUPS)."""
+    if variant == 'full':
+        return 'full'
+    chans = variant.replace('drop-', '').split(',')
+    return ','.join(sorted(chans, key=lambda c: CHANNELS.index(c) if c in CHANNELS else 99))
 
 
 def collect(index, subset):
@@ -102,7 +116,7 @@ def summarise(data, metrics):
     """Rows of mean / SD / delta / paired tests per variant and metric."""
     rows = []
     full = data.get('full', {})
-    for ch in ['full'] + CHANNELS:
+    for ch in VARIANTS:
         if ch not in data:
             continue
         for m in metrics:
@@ -136,7 +150,7 @@ def style(ax):
 
 
 def panel(ax, data, table, aligners, metric, delta=False, legend=False):
-    variants = [c for c in ['full'] + CHANNELS if c in data]
+    variants = [c for c in VARIANTS if c in data]
     if delta:
         variants = [v for v in variants if v != 'full']
     t = table[table.metric == metric].set_index('variant')
@@ -173,7 +187,7 @@ def panel(ax, data, table, aligners, metric, delta=False, legend=False):
             ax.axhspan(-sd_full, sd_full, color=GRID, alpha=0.8, zorder=1, lw=0,
                        label='±1 SD of the full model across seeds')
         ax.set_ylabel('Change from full model')
-        ax.set_xlabel('Channel left out', fontsize=8)
+        ax.set_xlabel('Channel(s) left out', fontsize=8)
     else:
         for a, vals in aligners.items():
             if metric in vals:
@@ -225,7 +239,7 @@ def main():
                 fig.legend(handles, labels, loc='lower right', ncol=len(handles), fontsize=7,
                            frameon=False, bbox_to_anchor=(0.995, 0.0))
             what = 'change from the full model' if delta else 'remote homology'
-            fig.suptitle(f'Channel ablation (leave one channel out), {what}: '
+            fig.suptitle(f'Channel ablation (channels left out), {what}: '
                          f'{subset.replace("_", " ")} queries', x=0.01, ha='left', fontsize=10)
             fig.text(0.01, 0.005, note, fontsize=7, color=INK2)
             fig.tight_layout(rect=(0, 0.03, 1, 0.96))

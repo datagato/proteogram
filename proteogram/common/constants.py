@@ -244,7 +244,7 @@ HYDROPHOBICITY_LIST = {
     'H': 8,
     'G': 0,
     'S': -5,
-    'Q': -20,
+    'Q': -10,
     
     # Hydrophilic
     'R': -14,

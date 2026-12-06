@@ -693,6 +693,10 @@ def print_table(df, cols, title, fmt='{:.4f}'):
 
 def main():
     parser = argparse.ArgumentParser(description='GO-based evaluation of structure search methods.')
+    parser.add_argument('--config', default='config.yml',
+                        help='Config file (default: config.yml in the working directory). Its '
+                             'proteogram_sim_results and embed_file say which Proteogram results are '
+                             'scored, so give each model its own config.')
     parser.add_argument('--annot_file', default=None,
                         help='Annotation TSV from create_scope_annotation_file.py, covering '
                              'the scope_eval_set proteins (default: annot_file in config.yml).')
@@ -738,7 +742,7 @@ def main():
                              'Proteogram results).')
     args = parser.parse_args()
 
-    config = read_yaml('config.yml')
+    config = read_yaml(args.config)
     k = args.k or config['top_k']
     annot_file = args.annot_file or config.get('annot_file')
     if not annot_file:
@@ -761,7 +765,7 @@ def main():
             config.get('save_bad_searches_dir') or os.path.abspath(proteogram_sim_results))),
         'eval_runs')
     run_dir = ev.make_run_dir(base_out, args.go_source, k, prefix='go_eval')
-    shutil.copy('config.yml', os.path.join(run_dir, 'config.yml'))
+    shutil.copy(args.config, os.path.join(run_dir, 'config.yml'))
     report_fh = open(os.path.join(run_dir, 'report.txt'), 'w')
     sys.stdout = ev.Tee(sys.__stdout__, report_fh)
     started = datetime.datetime.now()

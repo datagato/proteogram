@@ -39,6 +39,12 @@
 #   SEEDS="1 2" bash ablation_train.sh                  # add seeds 1 and 2
 #   CHANNELS="hydrophobicity distance" bash ablation_train.sh
 #   CUDA_VISIBLE_DEVICES=1 CHANNELS="vdw_attractive vdw_repulsive" bash ablation_train.sh
+#
+# Group ablations: a comma-separated entry blanks those channels together in one
+# model (list them in the order above so plot_ablation.py recognises the group):
+#   SEEDS="0 1 2 3 4" CHANNELS="vdw_attractive,vdw_repulsive,elec_attractive,elec_repulsive distance,hydrophobicity" bash ablation_train.sh
+# The first entry keeps only the two hydrophobicity channels (no MD energies); the
+# second keeps only the four energies.
 
 cd "$(dirname "$0")" || exit 1
 
