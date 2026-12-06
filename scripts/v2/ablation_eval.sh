@@ -20,7 +20,9 @@
 # Run from anywhere; paths are relative to scripts/v2. Options (environment):
 #   SUMMARY=ablation_logs/ablation_summary.tsv
 #   BASE_CONFIG=...    config to copy (default: run 3's eval copy)
-#   REFERENCE="0:eval_... 1:eval_... 2:eval_..."   full-model evals (seed:folder in eval_runs/)
+#   REFERENCE="0:eval_... 1:eval_... 2:eval_..."   full-model evals (seed:folder in eval_runs/,
+#                      or seed:path for evals elsewhere, e.g. the lines eval_batch.sh prints)
+#   EXTRA_REFERENCE="3:path 4:path"   appended to REFERENCE (full-model seeds 3-4)
 #   BOOTSTRAP=0        1 adds evaluate_methods_v2.py --bootstrap (Proteogram vs aligners;
 #                      slow, and plot_ablation.py does not need it)
 #   ONLY="distance"    restrict to these dropped channels
@@ -46,6 +48,7 @@ SUMMARY=${SUMMARY:-ablation_logs/ablation_summary.tsv}
 # Old layout (run 3): eval_20261125-225516 / eval_20261126-002519 / eval_20261126-010935.
 BASE_CONFIG=${BASE_CONFIG:-$EVAL_RUNS/eval_20261201-154123_superfamily_k10/config.yml}
 REFERENCE=${REFERENCE:-"0:eval_20261201-154123_superfamily_k10 1:eval_20261201-143907_superfamily_k10 2:eval_20261201-164228_superfamily_k10"}
+REFERENCE="$REFERENCE $EXTRA_REFERENCE"
 SPLIT=level-superfamily_holdout-family_seed0_max_image_size500_clean_blast0.001_eval_min_train20_ood-superfamily0.3
 TRAIN_LIST=$DATA/heldout_family_train_list_${SPLIT}_min_train20.lst
 QUERY_TYPES=$DATA/heldout_family_query_types_${SPLIT}.tsv
@@ -65,7 +68,9 @@ latest_eval() { ls -d "$1"/eval_*_k* 2>/dev/null | sort | tail -1; }
 printf 'variant\tdrop_channels\tseed\tmodel\teval_dir\n' > "$INDEX.tmp"
 for ref in $REFERENCE; do
   seed=${ref%%:*}
-  dir=$EVAL_RUNS/${ref#*:}
+  dir=${ref#*:}
+  # A bare folder name is looked up in eval_runs/; a path (e.g. from eval_batch.sh) is used as is.
+  [[ "$dir" == */* ]] || dir=$EVAL_RUNS/$dir
   if [ -d "$dir" ]; then
     model=$(grep -m1 '^model_file:' "$dir/config.yml" | sed -E "s/^model_file: *'?([^' #]+).*/\1/")
     printf 'full\t\t%s\t%s\t%s\n' "$seed" "$model" "$dir" >> "$INDEX.tmp"

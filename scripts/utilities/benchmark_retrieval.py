@@ -57,6 +57,7 @@ import argparse
 import csv
 import os
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -119,17 +120,31 @@ def parse_performance_report(stdout):
     return timings
 
 
+def _children_cpu_seconds():
+    """User + system CPU seconds consumed so far by terminated, waited-for child
+    processes (and their waited-for descendants). Summed over all CPU threads,
+    so it exceeds wall-clock time for multithreaded tools; GPU kernel time is
+    not included."""
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return ru.ru_utime + ru.ru_stime
+
+
 def _run_timed(cmd, cwd=None):
-    """Run cmd, returning (returncode, elapsed_wall_seconds, stdout, stderr).
-    returncode is None if the executable itself couldn't be launched (e.g. a
-    bad --*_bin path) -- elapsed is still measured, stderr holds the OSError.
+    """Run cmd, returning (returncode, elapsed_wall_seconds, cpu_seconds,
+    stdout, stderr). cpu_seconds is the child's user + system CPU time (the
+    delta of RUSAGE_CHILDREN; valid because runs are serial). returncode is
+    None if the executable itself couldn't be launched (e.g. a bad --*_bin
+    path) -- elapsed is still measured, stderr holds the OSError.
     """
+    cpu0 = _children_cpu_seconds()
     start = time.perf_counter()
     try:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     except OSError as exc:
-        return None, time.perf_counter() - start, '', str(exc)
-    return proc.returncode, time.perf_counter() - start, proc.stdout, proc.stderr
+        return None, time.perf_counter() - start, 0.0, '', str(exc)
+    wall = time.perf_counter() - start
+    cpu = _children_cpu_seconds() - cpu0
+    return proc.returncode, wall, cpu, proc.stdout, proc.stderr
 
 
 def run_proteogram(args, pdb_path, chain_id):
@@ -148,11 +163,11 @@ def run_proteogram(args, pdb_path, chain_id):
             cmd += ['--target_size', str(args.target_size)]
         if args.cg_method is not None:
             cmd += ['--cg_method', args.cg_method]
-        returncode, _wall, stdout, stderr = _run_timed(cmd, cwd=args.config_dir)
+        returncode, wall, cpu, stdout, stderr = _run_timed(cmd, cwd=args.config_dir)
 
     timings = parse_performance_report(stdout) if returncode is not None else {}
     ok = returncode == 0 and 'TOTAL' in timings
-    return ok, timings.get('TOTAL'), stderr
+    return ok, timings.get('TOTAL'), wall, cpu, stderr
 
 
 def run_gtalign(args, pdb_path):
@@ -161,24 +176,27 @@ def run_gtalign(args, pdb_path):
     with tempfile.TemporaryDirectory() as out_dir:
         cmd = [args.gtalign_bin, f'--qrs={pdb_path}', f'--rfs={corpus}',
                '-s', str(args.gtalign_score_threshold), '-o', out_dir]
-        returncode, elapsed, _stdout, stderr = _run_timed(cmd)
-    return returncode == 0, elapsed, stderr
+        returncode, elapsed, cpu, _stdout, stderr = _run_timed(cmd)
+    return returncode == 0, elapsed, elapsed, cpu, stderr
 
 
 def run_foldseek(args, pdb_path):
     """foldseek easy-search <query> <corpus>/ <out.tsv> <tmp>/ --format-output
     "query,target,qtmscore" --alignment-type 1 --exhaustive-search 1 -e inf
     --max-seqs 10000 --gpu <0|1>"""
-    corpus = args.corpus_structures_dir.rstrip('/') + '/'
+    # With --foldseek_db, search a target database prebuilt once (createdb, plus
+    # makepaddedseqdb for --gpu 1) so database creation is a one-time cost, not
+    # repeated per query; otherwise easy-search rebuilds it from the directory.
+    target = args.foldseek_db or (args.corpus_structures_dir.rstrip('/') + '/')
     with tempfile.TemporaryDirectory() as work_dir:
         out_tsv = os.path.join(work_dir, 'result.tsv')
         tmp_dir = os.path.join(work_dir, 'tmp') + '/'
-        cmd = [args.foldseek_bin, 'easy-search', pdb_path, corpus, out_tsv, tmp_dir,
+        cmd = [args.foldseek_bin, 'easy-search', pdb_path, target, out_tsv, tmp_dir,
                '--format-output', 'query,target,qtmscore',
                '--alignment-type', '1', '--exhaustive-search', '1',
                '-e', 'inf', '--max-seqs', '10000', '--gpu', str(args.foldseek_gpu)]
-        returncode, elapsed, _stdout, stderr = _run_timed(cmd)
-    return returncode == 0, elapsed, stderr
+        returncode, elapsed, cpu, _stdout, stderr = _run_timed(cmd)
+    return returncode == 0, elapsed, elapsed, cpu, stderr
 
 
 def run_usalign(args, pdb_path):
@@ -186,8 +204,8 @@ def run_usalign(args, pdb_path):
     corpus = args.corpus_structures_dir.rstrip('/') + '/'
     cmd = [args.usalign_bin, '-mol', 'prot', '-outfmt', '2',
            '-dir1', corpus, args.corpus_list_file, pdb_path]
-    returncode, elapsed, _stdout, stderr = _run_timed(cmd)
-    return returncode == 0, elapsed, stderr
+    returncode, elapsed, cpu, _stdout, stderr = _run_timed(cmd)
+    return returncode == 0, elapsed, elapsed, cpu, stderr
 
 
 def format_error(err, keep=300):
@@ -203,13 +221,22 @@ def format_error(err, keep=300):
 
 
 def run_and_record(method_name, run_fn, writer, csv_file, target, L, scope_id, tag):
-    ok, elapsed, err = run_fn()
+    """run_fn returns (ok, total_seconds, wall_seconds, cpu_seconds, stderr).
+    total_seconds is the headline number (Proteogram: its self-reported TOTAL;
+    baselines: external wall clock). wall_seconds is always the external
+    wall clock around the subprocess (includes process start-up and imports);
+    cpu_seconds is the child's user + system CPU time over all threads."""
+    ok, elapsed, wall, cpu, err = run_fn()
     if ok:
-        print(f'{tag} {method_name}: TOTAL {elapsed:.2f}s')
+        print(f'{tag} {method_name}: TOTAL {elapsed:.2f}s '
+              f'(external wall {wall:.2f}s, CPU {cpu:.2f}s)')
     else:
         print(f'{tag} {method_name}: FAILED -- {format_error(err)}')
+    good = ok and elapsed is not None
     writer.writerow([method_name, target, L, scope_id, ok,
-                     elapsed if (ok and elapsed is not None) else ''])
+                     elapsed if good else '',
+                     f'{wall:.3f}' if good else '',
+                     f'{cpu:.3f}' if good else ''])
     csv_file.flush()
 
 
@@ -277,6 +304,12 @@ if __name__ == '__main__':
                         help='Path to the USalign binary.')
     parser.add_argument('--gtalign_bin', default='gtalign',
                         help='Path to (or name on PATH of) the gtalign binary. Default: gtalign.')
+    parser.add_argument('--foldseek_db', default=None,
+                        help='Prebuilt Foldseek target database (path prefix) to search '
+                             'instead of --corpus_structures_dir, so database creation is '
+                             'not repeated per query. Build it from the same corpus with '
+                             '`foldseek createdb <corpus_dir>/ <db>`, and for --foldseek_gpu 1 '
+                             'also `foldseek makepaddedseqdb <db> <db>_pad` and pass <db>_pad.')
     parser.add_argument('--foldseek_gpu', type=int, default=1, choices=[0, 1],
                         help='Foldseek --gpu value. Default: 1.')
     parser.add_argument('--gtalign_score_threshold', type=float, default=0.0,
@@ -381,7 +414,7 @@ if __name__ == '__main__':
     writer = csv.writer(csv_file)
     if write_header:
         writer.writerow(['method', 'target_length', 'actual_length', 'scope_id', 'ok',
-                         'total_seconds'])
+                         'total_seconds', 'wall_seconds', 'cpu_seconds'])
         csv_file.flush()
 
     for i, (target, L, scope_id, pdb_file, chain_id) in enumerate(all_picks, 1):
@@ -402,7 +435,7 @@ if __name__ == '__main__':
         if not os.path.isfile(pdb_path):
             print(f'{tag}: WARNING structure file not found at {pdb_path} -- skipping.')
             for method_name, _ in jobs:
-                writer.writerow([method_name, target, L, scope_id, False, ''])
+                writer.writerow([method_name, target, L, scope_id, False, '', '', ''])
             csv_file.flush()
             continue
 
