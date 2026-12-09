@@ -23,9 +23,10 @@ from both sides' cell features and splits cos(q - mu, t - mu) exactly.
 Mapping back to the protein
 ---------------------------
 A proteogram is an L x L image of one domain (L = residues). The upper triangle
-holds VdW attractive (R), VdW repulsive (G) and C-alpha distance (B) for
-residue pair (i, j). The lower triangle holds electrostatic attractive (R),
-electrostatic repulsive (G) and hydrophobicity (B), rotated 180 degrees, so
+holds VdW attractive (R), VdW repulsive (G) and the hydrophobicity difference
+(B; internal name 'distance') for residue pair (i, j). The lower triangle holds
+electrostatic attractive (R), electrostatic repulsive (G) and the hydrophobicity
+mean (B; internal name 'hydrophobicity'), rotated 180 degrees, so
 lower pixel (p, q) is residue pair (L-1-p, L-1-q) (see proteogram.py). Cell
 maps are upsampled to the native L x L grid (undoing the search-time resize or
 pad) with total mass preserved, then split into residue-pair matrices for the

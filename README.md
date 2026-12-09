@@ -4,43 +4,71 @@
 
 Proteogram is a novel approach to protein structure similarity search that represents protein structures as image data, enabling the use of computer vision models for efficient and accurate similarity detection. This repository leverages the SCOPe 2.08 protein structure dataset and classification hierarchy (https://scop.berkeley.edu) both to train as well as evaluate models.
 
+### Overview
+
+<img src="assets/figures/workflow-layers-cgmin.png" width="80%" alt="Proteogram workflow: training, inference, Proteogram layout and a coarse-grained Martini model">
+
+The workflow has two parts (panel a); the numbers below match the figure's steps:
+
+- **Training** (top):
+  - **1:** The training set comes from SCOPe 2.08 domains (≤40% sequence identity, ≤500 residues). Whole families and superfamilies are held out for testing, and a BLAST screen removes test proteins that resemble the training set.
+  - **2:** Each structure becomes a Proteogram, an image of physicochemical properties of its residue pairs, resized to 500 × 500 × 3.
+  - **3:** A ResNet18, trained from random initialization, learns to predict the SCOPe superfamily (with fold and class as auxiliary targets). Training stops when remote-superfamily retrieval on the validation set stops improving.
+  - **4:** The search corpus is converted once into Proteograms with the same pipeline.
+- **Inference** (bottom):
+  - **1–2:** A query structure (a PDB chain or a predicted model) is converted into a Proteogram the same way, in about 13–37 s on a GPU.
+  - **3–4:** The trained network, with its classification layer removed, acts as an image-to-vector (Image2Vec) encoder and maps the Proteogram to a 512-dimensional embedding. The corpus Proteograms are embedded once with the same weights into a vector database.
+  - **5:** The query embedding is searched against that database by cosine similarity (top 10).
+  - **6:** The SCOPe classes, folds, superfamilies and GO terms of the closest hits characterize the query, including proteins that are not yet annotated.
+
+A Proteogram stores each residue pair $(i, j)$ twice, once in each triangle, with different properties in the red, green and blue channels (panel b):
+
+- **Upper triangle:** attractive and repulsive van der Waals energies, and the hydrophobicity difference.
+- **Lower triangle:** attractive and repulsive electrostatic energies, and the hydrophobicity mean.
+
+The four energies are averaged over a short molecular dynamics simulation of a coarse-grained Martini 3 model of the protein (panel c). The two hydrophobicity maps come from the residue sequence and the structure's contacts. The sections below describe each channel.
+
 ### Proteogram v2: Incorporating MD Simulations
 
-Proteogram v2 extends the original approach by incorporating molecular dynamics (MD) simulations to compute physics-based residue-residue interaction energies. Instead of using static distance and property maps, v2 runs a complete MD simulation pipeline using OpenMM with the AMBER ff19SB force field to calculate:
+Proteogram v2 extends the original approach by incorporating molecular dynamics (MD) simulations to compute physics-based residue-residue interaction energies. Instead of using static distance and property maps, v2 runs a short MD simulation of a coarse-grained Martini 3 model of the protein in OpenMM to calculate:
 
 - **Van der Waals energies** - Attractive and repulsive Lennard-Jones interactions
-- **Electrostatic energies** - Attractive and repulsive Coulomb interactions
+- **Electrostatic energies** - Attractive and repulsive reaction-field Coulomb interactions
 
-The MD pipeline includes energy minimization, NPT and NVT equilibration, and production dynamics. The resulting 3-channel data (with 6 attributes in total) provides a richer representation of protein structure that accounts for dynamic conformational sampling and explicit solvent effects.
+Each residue is represented by 1–4 beads, and the protein is simulated in explicit coarse-grained water with 0.15 M NaCl. The pipeline runs energy minimization, NVT and NPT equilibration (250 ps each) and 5 ns of production dynamics; the bead-pair energies are averaged over production snapshots and summed to residue pairs. The resulting 3-channel data (with 6 attributes in total) provides a richer representation of protein structure that accounts for dynamic conformational sampling and solvent effects.
+
+> **All-atom alternative.** The package also supports an all-atom pipeline (OpenMM with the AMBER ff19SB force field and explicit TIP3P water). It produces the same four energy maps at atomic resolution but is far slower (minutes to about an hour per protein, against seconds for Martini; see the timing tables under [System Requirements](#system-requirements)). **Coarse graining is the recommended path**, and the trained models and results in this repository use Martini Proteograms. Select the all-atom path by leaving `cg_method` empty in `config.yml` (or, for a single query, `--cg_method atomistic`).
 
 For detailed information on the MD simulation methodology, see the two available pipelines:
 
+- [Martini MD Simulation Methodology](docs/martini_md_simulation_methodology.md) (recommended) — the coarse-grained pipeline using the Martini 3 force field, which groups atoms into beads for substantially faster simulations at the cost of atomic detail.
 - [Atomistic MD Simulation Methodology](docs/atomistic_md_simulation_methodology.md) — the all-atom pipeline using OpenMM with the AMBER ff19SB force field and explicit solvent, providing the highest-resolution physics-based interaction energies.
-- [Martini MD Simulation Methodology](docs/martini_md_simulation_methodology.md) — the coarse-grained pipeline using the Martini force field, which groups atoms into beads for substantially faster simulations at the cost of atomic detail.
 
 The v2 Proteogram approach creates an NxN 3-channel image representation (where N is the residue length) by stacking three categories of physicochemical residue-level information in the upper triangle and three categories in the lower triangle, making v2 proteograms **asymmetric**:
 
-**Upper triangle** — MD-derived pairwise energies (AMBER ff19SB, averaged over 1 ns production trajectory) and Cα distances:
+**Upper triangle** — MD-derived pairwise energies (Martini 3, averaged over the 5 ns production trajectory) and the hydrophobicity difference:
 
 | Channel | Property | Description |
 |---------|----------|-------------|
-| R | VdW attractive energy | London dispersion ($r^{-6}$ term), kJ/mol; atom pairs within 0.8 nm recording cutoff |
-| G | VdW repulsive energy | Pauli repulsion ($r^{-12}$ term), kJ/mol; atom pairs within 0.8 nm recording cutoff |
-| B | Cα pairwise distance | All-pairs distogram from production MD trajectory (no cutoff) |
+| R | VdW attractive energy | Dispersion ($r^{-6}$ term), kJ/mol; protein bead pairs within the 1.1 nm cutoff, summed per residue pair |
+| G | VdW repulsive energy | Steric repulsion ($r^{-12}$ term), kJ/mol; protein bead pairs within the 1.1 nm cutoff, summed per residue pair |
+| B | Hydrophobicity difference | $\lvert h_i - h_j \rvert$ for residue pairs within 10 Å (Cα–Cα, crystal structure); 0 elsewhere |
 
-**Lower triangle** — complementary MD-pairwise energies and a chemical property:
+**Lower triangle** — complementary MD-pairwise energies and the hydrophobicity mean:
 
 | Channel | Property | Description |
 |---------|----------|-------------|
-| R | Electrostatic attractive energy | Opposite-charge residue pairs ($q_i \cdot q_j < 0$), kJ/mol; direct Coulomb, no distance cutoff |
-| G | Electrostatic repulsive energy | Like-charge residue pairs ($q_i \cdot q_j > 0$), kJ/mol; direct Coulomb, no distance cutoff |
-| B | Hydrophobicity delta | Absolute difference in hydrophobicity between residue pairs within the 10 Å Cα distance cutoff |
+| R | Electrostatic attractive energy | Opposite-charge bead pairs ($q_i \cdot q_j < 0$), kJ/mol; reaction-field Coulomb within the 1.1 nm cutoff, summed per residue pair |
+| G | Electrostatic repulsive energy | Like-charge bead pairs ($q_i \cdot q_j > 0$), kJ/mol; reaction-field Coulomb within the 1.1 nm cutoff, summed per residue pair |
 
-Each of the six maps is independently min-max scaled to [0–255] before combining into the final RGB image.
+(The all-atom pipeline instead records atom pairs within 0.8 nm for VdW and uses direct Coulomb with no cutoff for the electrostatic maps, averaged over a 1 ns production run; see its methodology document.)
+| B | Hydrophobicity mean | $(h_i + h_j)/2$ for residue pairs within 10 Å (Cα–Cα, crystal structure); 0 elsewhere |
+
+The four energy maps are each min-max scaled to [0–255] per image. The two hydrophobicity maps use a fixed scale instead, so the same residue pair has the same value in every protein: $h$ is the pH 7 hydrophobicity index (Monera et al. 1995; Asp −55 … Phe 100, `HYDROPHOBICITY_LIST`) rescaled to [0, 1], and inside a contact each map is lifted to $0.25 + 0.75 \cdot v$, so a contact is never 0 (pixel values 64–255). The internal channel names for `--drop_channels` remain `distance` (upper B) and `hydrophobicity` (lower B). Images made before this layout can be updated with `scripts/v2/patch_hydro_channels.py` without rerunning MD.
 
 Example Proteogram v2 (asymmetric):
 
-![](assets/figures/d3kfda_.png)
+<img src="assets/figures/d3kfda_.png" width="50%" alt="Example v2 proteogram (d3kfda_)">
 
 ### Proteogram v1: Distance, Hydrophobicity, and Charge Maps
 
@@ -54,7 +82,7 @@ This representation captures both spatial similarity through distograms and phys
 
 Example proteogram v1 (symmetric):
 
-![](assets/figures/3KFD_A.jpg)
+<img src="assets/figures/3KFD_A.jpg" width="50%" alt="Example of v1 proteogram for PDB 3KFD chain A">
 
 ## Getting started with Proteogram v2
 
@@ -161,7 +189,7 @@ This demo focuses on the **coarse-grained (CG) Martini** pipeline via `--cg_meth
 
 **Prerequisites:**
 
-1. A trained PyTorch CNN (`.pt` file) — produced by `train_multiple_models.py` and set as `model_file` in `config.yml`. For the benchmarking model, go to the Releases in this repository and download from the latest release.
+1. A trained PyTorch CNN (`.pt` file) — produced by `train_multiple_models_randomized_eval.py` (via `train_batch.sh`, pipeline [Step 3](#step-3--train)) and set as `model_file` in `config.yml`. For the benchmarking model, go to the Releases in this repository and download from the latest release.
 2. A pre-computed corpus embedding pickle — produced by `create_corpus_embeddings.py` (see below), set as `embed_file` in `config.yml`. For the benchmarking embeddings, go to the Releases in this repository and download from the latest release.
 
 **Building the corpus embeddings** (skip if using the released pickle). From `scripts/v2/`, run `create_corpus_embeddings.py` against the directory of corpus proteograms. Preprocessing (grid size, resize vs. pad, size cutoff) is read from the checkpoint's own metadata, so it always matches how the model was trained:
@@ -205,7 +233,7 @@ Arguments:
 - `--model_file` / `--embed_file`: Override the model checkpoint / corpus embeddings from `config.yml`
 - `--annot_file`: Optional SCOPe label file (`scope_eval_set_labels.tsv` format) — when provided and the query is present in it, prints a class/fold/superfamily/family agreement report for the top-K results
 
-> **Note:** The `--annot_file` label file is `scope_eval_set_labels.tsv`, which is generated by `evaluate_methods_v2.py` ([Step 6](#step-6--evaluate-all-methods)) — run that at least once to produce it. It has columns `pdb_id_chain`, `proteogram_file`, `class`, `fold`, `superfamily`, `family`. This is **not** the annotation lookup produced by `create_scope_annotation_file.py` (which holds GO terms and has different columns); that file will not work here.
+> **Note:** The `--annot_file` label file is `scope_eval_set_labels.tsv`, which is generated by `evaluate_methods_v2.py` (pipeline [Step 4](#step-4--search-and-evaluate), in each eval run folder) — run that at least once to produce it. It has columns `pdb_id_chain`, `proteogram_file`, `class`, `fold`, `superfamily`, `family`. This is **not** the annotation lookup produced by `create_scope_annotation_file.py` (which holds GO terms and has different columns); that file will not work here.
 
 > The query preprocessing (grid size, resize vs. pad, and the accepted chain-length cutoff) is read from the checkpoint metadata so the query is prepared exactly as the model was trained; the flags above are only needed to override that for legacy checkpoints.
 
@@ -218,253 +246,144 @@ Arguments:
 
 ### v2 End-to-End Train and Eval Pipeline
 
-This workflow is meant to provide instruction on creating a database of Proteograms, training an Img2Vec model, create a corpus of Proteogram embeddings, and evaluating the Proteogram approach against other popular structure search tools.
+This reproduces the paper's benchmark. It builds Proteograms for SCOPe 2.08 and makes the held-out split. It then runs GTalign, US-align and Foldseek on the evaluation corpus, trains five seeds of the model, and evaluates retrieval and GO transfer.
 
-This pipeline uses the **coarse-grained (CG) Martini** proteogram path (`cg_method: martini`), which groups atoms into beads for substantially faster proteogram creation than the all-atom pipeline. All the downstream steps (training, embedding, similarity, evaluation) operate on the resulting proteogram images and are identical regardless of which MD path produced them; only Step 1 differs. Set `cg_method` to null/empty to fall back to the slower atomistic pipeline.
+Steps 1–2 run Python scripts directly. Steps 3–6 use the batch scripts in `scripts/v2/`. These scripts take their paths from [batch_common.sh](scripts/v2/batch_common.sh) and [eval_config.yml](scripts/v2/eval_config.yml), not from `config.yml`. Each skips work that is already done, so an interrupted run can simply be restarted.
 
-All commands below are run from the `scripts/v2/` directory:
+**Inputs**, under `scripts/data/`:
+- the SCOPe 2.08 domain structures (`pdbstyle-2.08/`);
+- the SCOPe `dir.cla`, `dir.des` and `dir.hie` files;
+- `go/go-basic.obo` and `go/goslim_generic.obo`;
+- a list of domain IDs to include. We used CD-HIT clusters at 40% sequence identity.
+
+Run everything from `scripts/v2/`. The commands use the same names as `batch_common.sh`:
 ```bash
 cd scripts/v2
+DATA=../data/cdhits_protein_lists/scope2.08_all_40_pdb_filtered_cg   # every output goes here
+SPLIT=level-superfamily_holdout-family_seed0_max_image_size500_clean_blast0.001_eval_min_train20_ood-superfamily0.3
+TSV=../data/annot_files/ProteogramData_RCSB_PDBe_AnnotationsLookup_scope2.08_all_40_pdb_filtered_cg_Chains-2.tsv
 ```
+To use another folder or other split settings, change `DATA`, `SPLIT` and `TSV` in `batch_common.sh` and the paths in `eval_config.yml`.
 
 ---
 
-#### Step 1 — Create Proteograms
+#### Step 1 — Create Proteograms and the annotation file
 
-Set in `config.yml`:
+`create_v2_proteograms.py` reads its paths from `config.yml`:
 ```yaml
-scope_structures_dir: /path/to/pdb/structures   # input .ent/.pdb files
-all_proteograms_dir:  /path/to/output/proteograms
-cg_method: martini                              # 'martini' (fast, coarse-grained) or null/empty for atomistic
-limit_file: /path/to/limit.lst                  # optional: one PDB ID per line
+scope_structures_dir: ../data/pdbstyle-2.08/
+all_proteograms_dir:  ../data/cdhits_protein_lists/scope2.08_all_40_pdb_filtered_cg/proteograms_v2
+cg_method: martini              # coarse-grained (recommended); null for the all-atom path
+limit_file: /path/to/domain_ids.lst   # one SCOPe ID per line; null for every structure
 ```
-
-Run:
 ```bash
-python create_v2_proteograms.py
+python create_v2_proteograms.py --sequence_len_upper_cutoff 10000 --max_workers 8
 ```
+- **Size limit:** the upper cutoff is lifted here because the split in Step 2 applies the size limit (500 residues).
+- **Run time:** each protein goes through a full MD run (minimization, equilibration, production). Use `--max_workers` to run several at once, or split the limit file across machines.
+- **Image format:** images are written as lossless PNG. Keep that default: JPEG blurs the differences between channels.
+- **Other flags** are listed in the [Scripts reference](#scripts-reference).
 
-Key optional flags:
-- `--max_workers / -w`: Number of parallel worker processes (default: all available cores)
-- `--overwrite`: Recreate proteograms even if they already exist
-- `--verbose`: Enable verbose output and logging
-- `--save_simulated_pdb`: Save the final MD simulation structure as a PDB file to a subfolder
-- `--memory-efficient`: Lower peak RAM at the cost of speed (for proteins > ~150 residues on constrained hardware)
-- `--sequence_len_lower_cutoff`: Minimum chain length (residues) accepted; shorter chains are skipped (default: `20`)
-- `--sequence_len_upper_cutoff`: Maximum chain length (residues) accepted; longer chains are skipped (default: `200`)
-- `--image-format {png,jpg}`: Output image format (default: `png`, lossless). JPEG chroma subsampling discards much of what distinguishes the channels from one another — it keeps only ~51% of the R-vs-G contrast — so png is the right default for both training and the per-channel ablation study. Use `jpg` only to reproduce datasets generated before the switch
+The annotation file `$TSV` holds each domain's SCOPe labels and GO terms. Create it with `create_scope_annotation_file.py`, which reads its paths from `config.yml`:
+- `annot_file`, `fasta_style_file`, `limit_file`, `scope_structures_dir`;
+- `scope_cla_file`, `scope_des_file`, `scope_hie_file`;
+- `go_obo_file`, `goslim_obo_file`.
 
-> Proteogram creation runs an MD pipeline (energy minimization + equilibration + production). The Martini CG path is markedly faster than the all-atom path per protein; the atomistic path expects ~5 min for small domains (~50 residues) up to ~1 hour for larger ones (~200 residues) on a GPU. Use `--max_workers` to parallelize across cores, and split `--limit_file` across multiple instances/nodes to scale further.
+#### Step 2 — Make the held-out split and run the aligners
 
-> **Note:** The accepted chain-length range defaults to [20, 200] residues (`--sequence_len_lower_cutoff` / `--sequence_len_upper_cutoff`); chains outside it are skipped. The Cα distance cutoff (`calpha_atom_distance_cutoff=10` Å) remains hard-coded in [create_v2_proteograms.py](scripts/v2/create_v2_proteograms.py) — edit the script directly to change it.
-
-This step may be used to create a single Proteogram as well for inference (including an option to save the refined structure file from the MD simulation). For the interactive single-PDB workflow, see the [Single protein inference demo](#single-protein-inference-demo) above, which selects the CG method with `--cg_method martini`.
-
----
-
-#### Step 2 — Train the image embedding model
-
-Use `train_multiple_models_randomized_eval.py`, the current trainer. It performs its own reproducible, seeded train/val/**test** split from a single directory of proteograms (no manual `train/`/`eval/` split needed) and — importantly — writes a self-describing checkpoint: the grid size (`input_size`), preprocessing mode (`resize`), and residue cutoff (`max_image_size`) are stored in the checkpoint's `meta`, so the corpus-embedding and inference scripts recover the exact preprocessing automatically. Set in `config.yml`:
-```yaml
-training_data_dir: /path/to/proteograms        # single dir of proteogram .png files (.jpg also accepted)
-model_file_prefix: proteogram_model
-```
-
-Run (pretrained ResNet18, recommended — these are the settings behind the released demo model):
+`create_heldout_family_list.py` holds out whole families for validation and test, and about 30% of the eligible superfamilies as novel superfamilies. BLAST then removes any held-out protein that matches the training set (E ≤ 0.001). It writes the train, validation and test lists, the evaluation corpus (1,707 domains) and the query-type table to `$DATA`.
 ```bash
-python train_multiple_models_randomized_eval.py \
-  --data_dir /path/to/proteograms \
-  --model resnet18 \
-  --epochs 100 \
-  --batch_size 8 \
-  --lr 0.001 \
-  --patience 10 \
-  --seed 0 \
-  --max_image_size 300 \
-  --input_size 200 \
-  --resize \
-  --level superfamily \
-  --min_class_size 20 \
-  --loss ce \
-  --save_test_list \
-  --tsv_file ../data/ProteogramData_SCOP_RCSB_PDBe_AnnotationsLookup_AllSCOPe208.tsv
+python ../utilities/create_heldout_family_list.py --clean_split --ood_level superfamily \
+  -d $DATA/proteograms_v2 -t $TSV --level superfamily --max_image_size 500 \
+  --min_train_per_class 5,10,20 --seed 0   # training uses the min_train20 list
 ```
 
-Key flags:
-- `--max_image_size 300`: residue/pixel inclusion cutoff — proteograms larger than this (in either dimension) are excluded from training
-- `--input_size 200 --resize`: resize each included proteogram down to a 200×200 grid (decouples the model input size from the residue cutoff; requires `--resize`)
-- `--level class|fold|superfamily|family`: SCOPe hierarchy level to classify at (default: `class`)
-- `--min_class_size 20`: exclude classes with fewer than N samples to limit class imbalance
-- `--loss ce|focal|triplet_hierarchy`: cross-entropy (default), focal loss, or hierarchy-aware triplet loss (trains an embedding model directly for retrieval; ResNet18 only)
-- `--seed 0`: random seed for the reproducible train/val/test split
-- `--save_test_list`: write the held-out test-set prefixes to a `.lst` file (reuse later via `--test_list`)
-- `--model cnn` / `vit`: train a from-scratch ConvNet or a ViT-B/16 instead of ResNet18
-- `--exclude_classes h,i,j,k,l`: comma-separated classes to exclude
-- `--overwrite`: overwrite an existing saved model file
-
-The trained model `.pt` file is saved to `training_data_dir` with hyperparameters in the filename, e.g. `proteogram_model_resnet18_lr0.001_bs8_e53_seed0_max_image_size300_input200_resize_min_class_size20_level-superfamily_lossce_acc93.9.pt`.
-
-> The older `train_multiple_models.py` (manual `train/`/`eval/` split, no self-describing meta) remains available for legacy workflows, but new models should use `train_multiple_models_randomized_eval.py` so preprocessing is recorded in the checkpoint.
-
----
-
-#### Step 3 — Create corpus embeddings
-
-Embed the proteogram corpus into a single portable pickle with `create_corpus_embeddings.py`. Preprocessing (grid size, resize vs. pad, and the size cutoff) is read from the checkpoint's own `meta`, so it always matches how the model was trained — proteograms larger than the checkpoint's `max_image_size` are excluded rather than silently cropped. Set in `config.yml`:
-```yaml
-model_file: /path/to/proteogram_model_resnet18_..._acc93.9.pt
-embed_file: /path/to/resnet18_..._acc93.9_cg_embeddings.pkl
-```
-
-Run using the utility script (searches the given directories recursively for `.png` and `.jpg` files):
+Next, run the structure aligners all-vs-all on the corpus's structures. These baseline results do not depend on the model, so this is done once. Install [GTalign](https://github.com/minmarg/gtalign_alpha/releases), [US-align](https://github.com/pylelab/USalign) and [Foldseek](https://github.com/steineggerlab/foldseek/releases), and put them on your `PATH`. Write the outputs to the paths in `eval_config.yml`:
 ```bash
-python ../utilities/create_corpus_embeddings.py \
-  --model_file /path/to/proteogram_model_resnet18_..._acc93.9.pt \
-  --embed_file /path/to/resnet18_..._acc93.9_cg_embeddings.pkl \
-  --dirs /path/to/proteograms
+CORPUS=$DATA/heldout_family_eval_corpus_list_$SPLIT
+python ../utilities/copy_structures_by_prefix.py --prefix_file $CORPUS.lst \
+  --src_dir ../data/pdbstyle-2.08/ --dst_dir ${CORPUS}_structures/
+
+gtalign --qrs=${CORPUS}_structures/ --rfs=${CORPUS}_structures/ -s 0.0 \
+  -o $DATA/gtalign_out_heldout_family_eval_corpus_list_$SPLIT
+
+ls -1 ${CORPUS}_structures/ > ${CORPUS}_structures_for_usalign.lst
+USalign -mol prot -outfmt 2 -dir ${CORPUS}_structures/ ${CORPUS}_structures_for_usalign.lst \
+  > $DATA/usalign_out_on_heldout_family_eval_corpus_list_${SPLIT}_structures.tsv
+
+foldseek easy-search ${CORPUS}_structures/ ${CORPUS}_structures/ \
+  $DATA/foldseek_out_heldout_family_eval_corpus_list_$SPLIT.tsv $DATA/tmp_foldseek/ \
+  --format-output "query,target,qtmscore" --alignment-type 1 --exhaustive-search 1 \
+  -e inf --max-seqs 10000      # add --gpu 1 on a GPU
 ```
+The Foldseek flags make it a true all-vs-all, TM-align based search:
+- `--format-output "query,target,qtmscore"` outputs the TM-score normalized by the query, the counterpart of US-align's TM1.
+- `--alignment-type 1` uses TM-align. The default 3Di mode can give near-zero scores for distant pairs.
+- `--exhaustive-search 1`, `-e inf` and `--max-seqs 10000` turn off the prefilter, the E-value cutoff and the cap on hits.
 
-The script prints the resolved checkpoint meta and how many proteograms were kept vs. excluded by the size cutoff. The resulting pickle contains `{filename: embedding_tensor}` with filename-only keys (portable across machines), and is what the [Single protein inference demo](#single-protein-inference-demo) searches against.
+#### Step 3 — Train
 
----
+[configs.sh](scripts/v2/configs.sh) names the candidate configurations. Settings shared by all of them:
+- ResNet18 with fold and class auxiliary heads;
+- cross-entropy at the superfamily level with label smoothing 0.1;
+- early stopping on validation remote-superfamily capped P@10.
 
-#### Step 4 — Measure proteogram similarity
+A `-scratch` suffix (e.g. `resize500-scratch`) trains from random initialization instead of ImageNet weights.
 
-Set in `config.yml`:
-```yaml
-proteograms_for_sim_dir: /path/to/proteograms/eval   # proteograms to search across
-proteogram_sim_results:  /path/to/proteogram_similarity_results.tsv
-search_images_dir:       /path/to/search_images
-top_k: 5
-```
-
-Run (using pre-computed embeddings from Step 3):
+To reproduce the reported model, train it with five seeds:
 ```bash
-python measure_similarity_v2.py --no-embed
+CONFIG=resize500-scratch SEEDS="0 1 2 3 4" nohup bash train_batch.sh > train_logs/resize500-scratch.log 2>&1 &
 ```
+Each seed takes about 40 min on one RTX 4090. Each seed writes a log to `train_logs/`, and the script adds a row per seed to `train_logs/resize500-scratch_summary.tsv`. Models are saved in `$DATA` with their preprocessing recorded in the checkpoint.
 
-Or recompute embeddings for the eval set only:
+To repeat the model selection instead, run `confirm_configs.sh`. It trains every candidate (each with and without ImageNet weights, 5 seeds each) and ranks them on the validation set only. Test data is not used.
 ```bash
-python measure_similarity_v2.py
+nohup bash confirm_configs.sh > train_logs/confirm_configs.log 2>&1 &
+SUMMARY_ONLY=1 bash confirm_configs.sh      # comparison table -> train_logs/confirm_configs.tsv
 ```
 
-Key optional flags:
-- `--no-embed`: Skip embedding and load from `embed_file` (faster if embeddings already exist)
-- `--exclude_classes h,i,j,k,l`: Exclude classes from the search corpus
-- `--faiss`: Use an approximate nearest neighbour index instead of brute-force cosine search. Only worth it in combination with `--faiss_top_k` — see [Approximate search with FAISS](docs/faiss_search.md)
+#### Step 4 — Search and evaluate
 
-By default the script ranks the **entire** corpus for every query, so that
-Recall@K can be computed afterwards at any K. That is the right default for
-benchmarking, and it is why plain `--faiss` is *5x slower* than brute force: an
-exhaustive ranking gives an ANN index nothing to skip. Always pair `--faiss`
-with `--faiss_top_k`, at the cost of not being able to evaluate beyond that
-depth.
-
-On the released 13,503-proteogram corpus, a depth-capped index is **~5x faster
-than brute force while retaining 96% of the exact top-10**, and up to 12.6x if
-you accept 84%. The shipped `nprobe` default is deliberately conservative
-(1.9x, 99.1% recall); [docs/faiss_search.md](docs/faiss_search.md) has the full
-speed/recall sweep and how to tune it.
-
----
-
-#### Step 5 — Run GTalign, USalign, and Foldseek (for comparison)
-
-First copy the eval set structures to a flat directory:
+Evaluate every finished seed with `eval_batch.sh`:
 ```bash
-python ../utilities/copy_structures_by_prefix.py \
-  --prefix_file /path/to/eval.lst \
-  --src_dir /path/to/pdb/structures \
-  --dst_dir eval_structures
+TAG=resize500-scratch BOOTSTRAP=1 GO=1 nohup bash eval_batch.sh > eval_logs/eval_resize500-scratch.log 2>&1 &
 ```
+For each seed, it does the following in `$DATA/evaluation/model_runs/resize500-scratch_seed<s>/`:
+1. Copies the corpus's Proteograms into their own folder, the first time only.
+2. Writes a `config.yml` for that model.
+3. Embeds and searches the corpus (`measure_similarity_v2.py`) and writes `embeddings.pkl`.
+4. Scores retrieval for the Proteogram model and the three aligners (`evaluate_methods_v2.py`). Results go to `eval/eval_<time>_superfamily_k10/`.
 
-**GTalign:**
+The two options add:
+- `BOOTSTRAP=1`: paired bootstrap confidence intervals and Wilcoxon tests against each aligner.
+- `GO=1`: GO-term transfer (`evaluate_go_v2.py`), written to `go/`.
 
-Download a precompiled binary from the [GTalign releases page](https://github.com/minmarg/gtalign_alpha/releases) and add it to your PATH:
+The evaluation writes `scope_eval_set_labels.tsv`, which is the `--annot_file` for the [inference demo](#single-protein-inference-demo).
+
+#### Step 5 — Explanations and channel ablation (optional)
+
+`explain_batch.sh` splits a model's similarity scores over pairs of image regions and checks them against US-align. Step 1 selects query–target pairs by stratum, and step 2 explains each pair:
 ```bash
-wget https://github.com/minmarg/gtalign_alpha/releases/latest/download/gtalign_Linux_x86_64.tar.gz
-tar -xzf gtalign_Linux_x86_64.tar.gz
-export PATH="$PATH:$(pwd)/bin"   # or move the binary to /usr/local/bin
+CONFIG=resize500-scratch SEED=2 USALIGN=$(command -v USalign) nohup bash explain_batch.sh \
+  > eval_logs/explain_resize500-scratch_seed2.log 2>&1 &
 ```
+Output goes to `$DATA/evaluation/explain_runs/`. The header of [explain_batch.sh](scripts/v2/explain_batch.sh) shows how to explain only selected case studies.
 
-Run all-vs-all structural search on the eval set:
+The channel ablation retrains the model with each channel blanked: the six channels, then all four energies and both hydrophobicity channels as groups. That is 40 runs. `ablation_eval.sh` then evaluates them and draws the figures in `$DATA/evaluation/ablation_runs/`:
 ```bash
-gtalign --qrs=eval_structures --rfs=eval_structures -s 0.0 -o gtalign_out
+CONFIG=resize500-scratch nohup bash ablation_train.sh > train_logs/ablation.log 2>&1 &
+CONFIG=resize500-scratch bash ablation_eval.sh
 ```
 
-**US-align:**
+#### Step 6 — Corpus embeddings for inference
 
-Clone and compile from source (requires a C++ compiler):
+`eval_batch.sh` already embeds the evaluation corpus. To embed a different set of Proteograms for the [inference demo](#single-protein-inference-demo), use `create_corpus_embeddings.py`. It reads the grid size, resize mode and size cutoff from the checkpoint:
 ```bash
-git clone https://github.com/pylelab/USalign.git
-cd USalign && make
-export PATH="$PATH:$(pwd)"   # or move the binary to /usr/local/bin
+python ../utilities/create_corpus_embeddings.py --model_file /path/to/model.pt \
+  --embed_file /path/to/corpus_embeddings.pkl --dirs /path/to/proteograms
 ```
 
-Run all-vs-all structural search on the eval set:
-```bash
-ls -1 eval_structures > eval_structures_names.lst
-USalign \
-  -mol prot -outfmt 2 \
-  -dir eval_structures eval_structures_names.lst \
-  > usalign_out.tsv
-```
-
-**Foldseek:**
-
-Install Foldseek via conda or download a static binary from the [Foldseek releases page](https://github.com/steineggerlab/foldseek/releases):
-```bash
-conda install -c bioconda foldseek
-```
-
-Run all-vs-all structural search on the eval set:
-```bash
-foldseek easy-search eval_structures/ eval_structures/ foldseek_out.tsv tmp_foldseek/ \
-  --format-output "query,target,qtmscore" \
-  --alignment-type 1 \
-  --exhaustive-search 1 \
-  -e inf \
-  --max-seqs 10000
-```
-
-Key flags:
-- `--format-output "query,target,qtmscore"`: outputs query ID, target ID, and TM-score normalized by query length (the correct analog to USalign's TM1 score for ranking)
-- `--alignment-type 1`: forces TM-align-based structural alignment (default 3Di mode can produce near-zero scores for distant pairs when prefiltering is disabled)
-- `--exhaustive-search 1`: disables the k-mer prefilter to ensure true all-vs-all comparison
-- `-e inf`: removes the e-value cutoff
-- `--max-seqs 10000`: sets the maximum results per query above the eval set size
-
-> **Important:** Run Foldseek against the same `eval_structures/` directory used for GTalign and USalign. Including train-set structures will cause most targets to be absent from the evaluation label set, giving artificially low scores.
-
----
-
-#### Step 6 — Evaluate all methods
-
-Set in `config.yml`:
-```yaml
-scope_eval_set:       /path/to/eval.lst
-gtalign_results_dir:  /path/to/gtalign_out
-usalign_results:      /path/to/usalign_out.tsv
-foldseek_results:     /path/to/foldseek_out.tsv   # optional
-scope_cla_file:       /path/to/dir.cla.scope.2.08-stable.txt
-scope_des_file:       /path/to/dir.des.scope.2.08-stable.txt
-scope_hie_file:       /path/to/dir.hie.scope.2.08-stable.txt
-save_bad_searches_dir:  /path/to/bad_searches
-save_good_searches_dir: /path/to/good_searches
-```
-
-Run:
-```bash
-python evaluate_methods_v2.py
-```
-
-Key optional flags:
-- `--exclude_classes h,i,j,k,l`: Match the classes excluded during training and similarity search
-- `--bootstrap`: After the metric tables, report paired per-query bootstrap confidence intervals and Wilcoxon p-values for the Proteogram-minus-alignment delta at each level/metric. Since all methods score the same queries, this tests whether the margin is statistically significant and how sensitive it is to which proteins are in the test set
-- `--n_boot N`: Number of bootstrap resamples for `--bootstrap` (default: `10000`)
-- `--boot_seed N`: RNG seed for `--bootstrap` resampling (default: `0`)
-
-Outputs Precision@K, MAP@K, and Recall@K for each method (Proteogram, GTalign, USalign and optionally Foldseek) at the structure class and fold levels.
+**Running the steps by hand:** each batch script prints the Python commands it runs. Use `DRY_RUN=1` with the training scripts, or read the command at the top of each log. The [Scripts reference](#scripts-reference) lists every script's `config.yml` keys and flags, for example for running `measure_similarity_v2.py` with FAISS ([docs/faiss_search.md](docs/faiss_search.md)).
 
 ### Running an MD simulation (without creating a Proteogram)
 
@@ -484,7 +403,8 @@ model = MartiniNonBondedForceModel(
 )
 
 # Full CG MD pipeline. Returns 5 NxN matrices:
-# vdw attractive/repulsive, es attractive/repulsive, and frame-averaged Cα distances.
+# vdw attractive/repulsive, es attractive/repulsive, and frame-averaged Cα distances
+# (the distances are returned but are not part of the Proteogram image).
 vdw_attractive, vdw_repulsive, es_attractive, es_repulsive, dist_avg = model.run_full_pipeline(
     npt_steps=25000,            # NPT equilibration (25,000 steps ≈ 250 ps)
     nvt_steps=25000,            # NVT equilibration (25,000 steps ≈ 250 ps)
@@ -548,7 +468,7 @@ The `v1` and `v2` subfolders have their own `config.yml` (copy from the correspo
 
 | Script | Purpose | Config Variables (`config.yml`) | Command-Line Arguments |
 |--------|---------|--------------------------------|------------------------|
-| `v2/create_v2_proteograms.py` | Create proteograms using MD-based nonbonded energy calculations, distances, and hydrophobicity deltas. `cg_method: martini` selects the fast coarse-grained path; null/empty uses the all-atom path. Note: `calpha_atom_distance_cutoff=10` Å is **hard-coded** in the script (not config/CLI) | `limit_file`, `scope_structures_dir`, `all_proteograms_dir`, `cg_method` | `--max_workers/-w`, `--overwrite`, `--verbose`, `--debug`, `--memory-efficient`, `--save_simulated_pdb`, `--sequence_len_lower_cutoff` (default 20), `--sequence_len_upper_cutoff` (default 200), `--image-format {png,jpg}` (**default png**, lossless; `jpg` only to reproduce pre-switch datasets) |
+| `v2/create_v2_proteograms.py` | Create proteograms using MD-based nonbonded energy calculations and the hydrophobicity difference and mean maps. `cg_method: martini` selects the fast coarse-grained path; null/empty uses the all-atom path. Note: `calpha_atom_distance_cutoff=10` Å is **hard-coded** in the script (not config/CLI) | `limit_file`, `scope_structures_dir`, `all_proteograms_dir`, `cg_method` | `--max_workers/-w`, `--overwrite`, `--verbose`, `--debug`, `--memory-efficient`, `--save_simulated_pdb`, `--sequence_len_lower_cutoff` (default 20), `--sequence_len_upper_cutoff` (default 200), `--image-format {png,jpg}` (**default png**, lossless; `jpg` only to reproduce pre-switch datasets) |
 | `v2/query_similar_proteins.py` | Create a proteogram for a single query PDB and find the top-K most similar proteins from a pre-computed corpus | `top_k`, `model_file`, `embed_file`, `cg_method`, `proteograms_for_sim_dir` (optional — parent or root directory containing corpus `.png`/`.jpg` files, searched recursively, needed for result image) | `--pdb_file/-p`, `--chain_id/-c`, `--cg_method` (`martini`\|`atomistic`), `--output_dir/-o`, `--top_k/-k`, `--model_file`, `--embed_file`, `--annot_file` (optional agreement report), `--target_size`, `--resize/--no-resize`, `--sequence_len_lower_cutoff`, `--sequence_len_upper_cutoff`. Preprocessing (grid/resize/cutoff) defaults to the checkpoint meta |
 | `v2/measure_similarity_v2.py` | Batch similarity search across all proteograms. Brute-force cosine by default; `--faiss` switches to an ANN index (see [docs/faiss_search.md](docs/faiss_search.md)) | `top_k`, `model_file`, `embed_file`, `proteogram_sim_results`, `proteograms_for_sim_dir`, `search_images_dir` | `--exclude_classes/-x`, `--overwrite`, `--embed/--no-embed`, `--faiss`, `--faiss_top_k`, `--faiss_pq`, `--faiss_index_file` |
 | `v2/train_multiple_models_randomized_eval.py` | **Current trainer.** Train ResNet18/ConvNet/ViT-B/16 with a reproducible seeded train/val/**test** split from a single directory; writes a self-describing checkpoint (grid/resize/cutoff in `meta`). Supports classification (`ce`/`focal`) and retrieval (`triplet_hierarchy`) losses | `training_data_dir`, `model_file_prefix`, `pretrained` | `--data_dir/-d`, `--model/-m` (`cnn`\|`resnet18`\|`vit`), `--epochs/-e`, `--batch_size/-b`, `--lr/-l`, `--pretrained/--no-pretrained`, `--seed`, `--max_image_size`, `--input_size`, `--resize`, `--level`, `--min_class_size`, `--loss` (`ce`\|`focal`\|`triplet_hierarchy`), `--patience`, `--val_size`, `--test_size`, `--save_test_list/--no-save_test_list`, `--save_train_list`, `--test_list`, `--exclude_classes/-x`, `--tsv_file/-t`, `--overwrite/-o`, `--verbose/-v` (plus `--triplet_*`, `--focal_gamma`, `--embed_dim` for the respective losses) |
@@ -556,6 +476,9 @@ The `v1` and `v2` subfolders have their own `config.yml` (copy from the correspo
 | `v2/evaluate_methods_v2.py` | Evaluate proteogram approach vs GTalign, USalign, and Foldseek | `top_k`, `scope_eval_set`, `proteogram_sim_results`, `gtalign_results_dir`, `usalign_results`, `foldseek_results` (optional), `search_images_dir`, `save_bad_searches_dir`, `save_good_searches_dir`, `scope_cla_file`, `scope_des_file`, `scope_hie_file` | `--overwrite`, `--exclude_classes/-x`, `--bootstrap`, `--n_boot` (default 10000), `--boot_seed` (default 0) |
 | `v2/create_scope_annotation_file.py` | Generate an annotation lookup file (SCOPe pipeline) from SCOPe-named structures, with GO terms | `limit_file`, `scope_structures_dir`, `annot_file`, `fasta_style_file`, `scope_cla_file`, `scope_des_file`, `scope_hie_file`, `go_obo_file`, `goslim_obo_file` | None |
 | `v2/create_pdb_annotation_file.py` | Generate an annotation lookup file (PDB pipeline, no SCOPe) from per-chain monomer PDBs, with GO terms | `pdb_monomers_dir`, `annot_file`, `fasta_style_file`, `limit_file`, `go_obo_file`, `goslim_obo_file` | None |
+| `v2/train_batch.sh`, `v2/confirm_configs.sh` | Train a named configuration ([configs.sh](scripts/v2/configs.sh)) for several seeds; run and rank the confirmation round on validation | None (paths in `batch_common.sh`) | Environment: `CONFIG`, `SEEDS`, `DROP`, `DRY_RUN`, `FORCE`, `SUMMARY_ONLY`; `CONFIGS` for the confirmation round (see each script's header) |
+| `v2/eval_batch.sh` | Search, retrieval eval and optional GO eval of every seed of a trained configuration, into `evaluation/model_runs/<TAG>_seed<s>/` | None (`eval_config.yml`, `batch_common.sh`) | Environment: `TAG`, `SEEDS`, `BOOTSTRAP`, `GO`, `FORCE` |
+| `v2/explain_batch.sh`, `v2/ablation_train.sh`, `v2/ablation_eval.sh` | Similarity-map explanations for one model; channel ablation training and evaluation | None (`eval_config.yml`, `batch_common.sh`) | Environment: `CONFIG`, `SEED`, `USALIGN`, `PAIRS_FILE`, `CHANNELS` and others (see each script's header) |
 | `v2/create_balanced_scope_train_eval_lists.py` | Create balanced train/eval splits from CD-HIT clustered results | None | `--lst-file/-l`, `--lookup-tsv/-t`, `--class-column/-c`, `--id-column/-i`, `--n-per-class/-n`, `--eval-fraction/-e`, `--no-eval`, `--train-output`, `--eval-output`, `--split-train`, `--split-eval`, `--exclude-classes`, `--seed/-s` |
 
 ### `scripts/v1/`
@@ -574,6 +497,7 @@ The `v1` and `v2` subfolders have their own `config.yml` (copy from the correspo
 | Script | Purpose | Config Variables | Command-Line Arguments |
 |--------|---------|-----------------|------------------------|
 | `utilities/create_corpus_embeddings.py` | Embed all proteograms found recursively across one or more directories into a single portable `{filename: embedding}` corpus pickle; preprocessing is read from the checkpoint meta | None | `--model_file/-m`, `--embed_file/-e`, `--dirs/-d` (one or more), `--target_size`, `--resize/--no-resize`, `--max_image_size` (last three override legacy checkpoints without meta) |
+| `utilities/create_heldout_family_list.py` | Held-out split: families held out for validation and test, a share of superfamilies held out as novel, BLAST screen against training; writes the train/val/test lists, evaluation corpus and query types | None | `--data_dir/-d`, `--tsv_file/-t`, `--level`, `--max_image_size`, `--clean_split`, `--ood_level`, `--ood_frac`, `--min_train_per_class`, `--blast_evalue`, `--seed`, `--out_dir/-o` (see the script's docstring) |
 | `utilities/create_ablation_proteograms.py` | Create per-channel ablation image sets (each of the 6 channel/triangle combinations isolated, others set to the dataset mean) for interpretability studies. **PNG in and PNG out** — matches `create_v2_proteograms.py`'s default output format, since JPEG chroma subsampling erases much of the difference between the channels being compared | None | `input_dir` (positional), `output_dir` (positional) |
 | `utilities/split_pdb_into_chains.py` | Split downloaded PDB files into per-chain monomer files (`{PDBID}_{CHAIN}.pdb`) | `pdb_download_dir`, `pdb_monomers_dir` | None |
 | `utilities/download_pdb_before_date.py` | Download all RCSB PDB structures deposited before a given date | None | `--before` (YYYY-MM-DD, required), `--output-dir` (required), `--format` (`pdb`\|`cif`), `--workers`, `--ids-file` |

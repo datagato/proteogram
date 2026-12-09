@@ -443,12 +443,14 @@ class ConvNet(nn.Module):
         self.fc1 = nn.Linear(256, 128)
         self.fc2 = nn.Linear(128, num_classes)
 
+    def features(self, x):
+        """The 256-d pooled feature, which search uses as the embedding (Img2Vec
+        strips fc1 and fc2)."""
+        x = self.block4(self.block3(self.block2(self.block1(x))))
+        return self.gap(x).view(x.size(0), -1)  # flatten: (batch, 256)
+
     def forward(self, x):
-        x = self.block1(x)
-        x = self.block2(x)
-        x = self.block3(x)
-        x = self.block4(x)
-        x = self.gap(x).view(x.size(0), -1)    # flatten: (batch, 256)
+        x = self.features(x)
         x = F.dropout(F.relu(self.fc1(x)), p=0.5, training=self.training)
         x = self.fc2(x)
         return x
@@ -616,9 +618,10 @@ def compute_val_patk(model, val_loader, device, k=5):
 
 
 def resnet18_features(model, x):
-    """The 512-d pooled feature search uses as the embedding (Img2Vec strips the
-    classification head), for a plain ResNet18 or a MultiHeadResNet18."""
-    if isinstance(model, MultiHeadResNet18):
+    """The pooled feature search uses as the embedding (Img2Vec strips the
+    classification head): 512-d for a plain ResNet18 or a MultiHeadResNet18,
+    256-d for the from-scratch ConvNet."""
+    if isinstance(model, (MultiHeadResNet18, ConvNet)):
         return model.features(x)
     x = model.maxpool(model.relu(model.bn1(model.conv1(x))))
     x = model.layer4(model.layer3(model.layer2(model.layer1(x))))
@@ -1365,8 +1368,9 @@ if __name__ == '__main__':
                         help="Comma-separated proteogram channels to blank (set to 0) in every "
                              "train/val/test image, for channel ablation: "
                              f"{', '.join(CHANNEL_NAMES)}. Upper half: VdW attractive (R), VdW "
-                             "repulsive (G), C-alpha distance (B); lower half: electrostatic "
-                             "attractive (R), electrostatic repulsive (G), hydrophobicity (B). "
+                             "repulsive (G), hydrophobicity difference (B, 'distance'); lower half: "
+                             "electrostatic attractive (R), electrostatic repulsive (G), hydrophobicity "
+                             "mean (B, 'hydrophobicity'). "
                              "Recorded in the checkpoint meta so search blanks the same channels.")
     parser.add_argument('--exclude_classes', '-x',
                         type=str,
@@ -1559,8 +1563,8 @@ if __name__ == '__main__':
         if args.loss == 'triplet_hierarchy':
             raise ValueError('--early_stop_metric is for --loss ce/focal; triplet_hierarchy '
                              'already stops on retrieval (--triplet_early_stop_level).')
-        if args.model != 'resnet18':
-            raise ValueError('--early_stop_metric remote_superfamily needs --model resnet18.')
+        if args.model not in ('resnet18', 'cnn'):
+            raise ValueError('--early_stop_metric remote_superfamily needs --model resnet18 or cnn.')
         if args.early_stop_k < 1:
             raise ValueError('--early_stop_k must be at least 1.')
         if args.patience is None:
@@ -1837,7 +1841,7 @@ if __name__ == '__main__':
     # early-stopping metric with --early_stop_metric remote_superfamily. It
     # needs each val protein's superfamily and family in val_loader order.
     track_retrieval = False
-    if args.model == 'resnet18' and args.loss != 'triplet_hierarchy':
+    if args.model in ('resnet18', 'cnn') and args.loss != 'triplet_hierarchy':
         annot = full_dataset.annot_frame.drop_duplicates('SCOPeID').set_index('SCOPeID')
         val_ids = [os.path.splitext(os.path.basename(full_dataset.files[i]))[0]
                    for i in val_indices]

@@ -1,7 +1,21 @@
 """Proteogram V2 module for protein structure analysis and visualization.
 
-This module defines the ProteogramV2 class, which provides methods for generating proteogram maps from PDB files. The proteogram maps include distance, hydrophobicity,
-Van der Waals, and electrostatic interaction maps. The class also integrates with the NonBondedForceModel module to perform molecular dynamics simulations for calculating the non-bonded interaction energies."""
+This module defines the ProteogramV2 class, which generates a Proteogram from a
+PDB file: an N x N RGB image in which every residue pair (i, j), i < j, appears
+twice, once in each triangle.
+
+    upper triangle (pixel i, j):         R VdW attractive, G VdW repulsive,
+                                         B hydrophobicity difference |h_i - h_j|
+    lower triangle (rotated 180 deg):    R electrostatic attractive,
+                                         G electrostatic repulsive,
+                                         B hydrophobicity mean (h_i + h_j) / 2
+
+The four energies come from a short MD simulation (NonBondedForceModel) and are
+min-max scaled per image. The two hydrophobicity channels are on a fixed scale
+(see hydrophobicity_pair_maps), so the same residue pair has the same value in
+every protein. Internally (similarity_maps.CHANNELS, --drop_channels) the two
+blue channels keep their historical names, 'distance' (upper) and
+'hydrophobicity' (lower)."""
 
 import numpy as np
 import warnings
@@ -18,11 +32,57 @@ from .martini_nonbonded_forces import MartiniNonBondedForceModel
 # Ignore PDB construction warnings
 warnings.filterwarnings("ignore", category=PDBConstructionWarning)
 
+# Hydrophobicity scale bounds (HYDROPHOBICITY_LIST, pH 7, Monera et al. 1995:
+# D -55 ... F 100), used to put h on a fixed [0, 1] scale.
+HYDRO_MIN = min(HYDROPHOBICITY_LIST.values())
+HYDRO_MAX = max(HYDROPHOBICITY_LIST.values())
+# Inside a contact both hydrophobicity channels are lifted to
+# CONTACT_FLOOR + (1 - CONTACT_FLOOR) * value, so a contact is never 0 (pixel
+# values 64-255) and identical or equally hydrophobic residues do not look like
+# "no contact".
+CONTACT_FLOOR = 0.25
+
+
+def hydrophobicity_pair_maps(sequence, dist_matrix, cutoff=10.0, floor=CONTACT_FLOOR):
+    """Hydrophobicity difference and mean maps for residue pairs in contact.
+
+    h is HYDROPHOBICITY_LIST rescaled to [0, 1] on its fixed range. For pairs
+    i < j whose Calpha-Calpha distance is below cutoff (Angstrom), the maps are
+    |h_i - h_j| and (h_i + h_j) / 2, lifted to floor + (1 - floor) * value;
+    every other entry (non-contacts, the diagonal and the lower triangle) is 0.
+    A residue missing from the scale contributes the floor value.
+
+    Args:
+        sequence (str): one-letter sequence, one letter per row of dist_matrix.
+        dist_matrix (numpy.ndarray): Calpha distances; only the upper triangle
+            (i < j) is read, as filled by ProteogramV2.calc_dist_matrix.
+        cutoff (float): contact cutoff in Angstrom.
+        floor (float): minimum value of a contact, in [0, 1).
+
+    Returns:
+        tuple(numpy.ndarray, numpy.ndarray): (difference, mean) as uint8 arrays
+            of shape (n, n), upper triangle only.
+    """
+    n = len(sequence)
+    if dist_matrix.shape != (n, n):
+        raise ValueError(f'dist_matrix shape {dist_matrix.shape} does not match sequence length {n}')
+    contact = np.triu(dist_matrix < cutoff, k=1)
+    h = np.array([HYDROPHOBICITY_LIST.get(a, np.nan) for a in sequence], dtype=np.float64)
+    hn = (h - HYDRO_MIN) / (HYDRO_MAX - HYDRO_MIN)
+    maps = []
+    for v in (np.abs(hn[:, None] - hn[None, :]), (hn[:, None] + hn[None, :]) / 2):
+        v = np.nan_to_num(v, nan=0.0)
+        v = np.where(contact, floor + (1 - floor) * v, 0.0)
+        maps.append(np.round(np.clip(v, 0, 1) * 255).astype(np.uint8))
+    return maps[0], maps[1]
+
+
 class ProteogramV2:
     """Proteogram V2 class for generating protein structure maps.
 
-    This class provides methods for calculating distance maps, hydrophobicity maps,
-    and other structural features from PDB files.
+    This class computes the MD energy maps and the hydrophobicity maps of a
+    chain and stacks them into a Proteogram (see the module docstring for the
+    channel layout).
 
     Attributes:
         pdb_path (str): Path to the PDB file.
@@ -31,7 +91,7 @@ class ProteogramV2:
         chain: Selected chain from the model.
         allowed_amino_acids (dict): Mapping of residue names to single-letter codes.
         sequence (str): Amino acid sequence of the chain.
-        calpha_atom_distance_cutoff (float): Cα distance cutoff for hydrophobicity map in Angstroms.
+        calpha_atom_distance_cutoff (float): Cα contact cutoff for the hydrophobicity maps in Angstroms.
         sequence_len_lower_cutoff (int): Minimum sequence length for valid chains.
         sequence_len_upper_cutoff (float): Maximum sequence length for valid chains.
     """
@@ -133,8 +193,9 @@ class ProteogramV2:
                              cg_method: str | None = 'use_instance'):
         """Calculate the proteogram maps.
 
-        Computes distance, hydrophobicity, Van der Waals, and electrostatic maps
-        for the protein structure.
+        Computes the Van der Waals and electrostatic maps (MD) and the
+        hydrophobicity difference and mean maps (crystal structure) and stacks
+        them as described in the module docstring.
 
         Args:
             return_simulated_pdb (bool): If True, also return the final
@@ -212,40 +273,42 @@ class ProteogramV2:
             vdw_e_att, vdw_e_rep, es_e_att, es_e_rep, disto_map = pipeline_result
             simulated_pdb = None
 
-        # Hydrophobicity map: always use crystal-structure Cα distances so the
+        # Hydrophobicity maps: always use crystal-structure Cα distances so the
         # pattern is consistent across atomistic and CG runs. The MD-derived
         # disto_map uses BB bead centroids in CG (shifted ~0.5–1 Å from Cα),
-        # which changes which pairs fall within the distance cutoff.
-        hydro_map = self.calc_hydrophobicity_map(self.sequence, self.calc_dist_matrix())
-        
-        # Normalize all maps to [0-255].
+        # which changes which pairs fall within the distance cutoff. They are
+        # on a fixed scale already (uint8), so they are not min-max scaled.
+        hydro_diff_map, hydro_mean_map = self.calc_hydrophobicity_maps()
+
+        # Normalize the energy maps to [0-255].
         # Attractive energy maps (vdw_att, es_att) have values ≤ 0; zero means no
         # interaction and would otherwise normalize to 255 (brightest), flooding the
         # image with spurious signal. Taking abs() first makes zero → 0 (dark = no
         # interaction) and large magnitude → bright, which is the correct convention.
-        # Repulsive maps (vdw_rep, es_rep) and hydro_map are already ≥ 0 so zero
-        # naturally normalizes to 0 — no transformation needed for those.
+        # Repulsive maps (vdw_rep, es_rep) are already ≥ 0 so zero naturally
+        # normalizes to 0 — no transformation needed for those.
         # For CG (Martini) the hard 1.1 nm cutoff creates many exact zeros; clipping
         # at the 99th percentile of non-zero values before normalizing spreads the
         # dynamic range across the actual interaction region rather than letting a few
         # outlier pairs compress everything else toward black.
+        # TODO: before the next generation run, also save the raw energy matrices
+        # (vdw_e_att, vdw_e_rep, es_e_att, es_e_rep) as a compressed .npz next to
+        # the PNG, so the energy scaling can be changed later by re-patching the
+        # images (like scripts/v2/patch_hydro_channels.py) instead of rerunning MD.
         _pct = 99 if method == 'martini' else None
-        norm_disto_map, disto_err = self.normalize_map(disto_map, percentile=_pct)
-        norm_hydro_map, hydro_err = self.normalize_map(hydro_map, percentile=_pct)
         norm_vdw_att_map, vdw_att_err = self.normalize_map(np.abs(vdw_e_att), percentile=_pct)
         norm_vdw_rep_map, vdw_rep_err = self.normalize_map(vdw_e_rep, percentile=_pct)
         norm_es_att_map, es_att_err = self.normalize_map(np.abs(es_e_att), percentile=_pct)
         norm_es_rep_map, es_rep_err = self.normalize_map(es_e_rep, percentile=_pct)
         
-        # Clear the original energy maps to save memory
-        del disto_map, hydro_map, vdw_e_att, vdw_e_rep, es_e_att, es_e_rep
+        # Clear the original energy maps to save memory. The MD distance map is
+        # no longer part of the image.
+        del disto_map, vdw_e_att, vdw_e_rep, es_e_att, es_e_rep
         del pipeline_result
         gc.collect()  # Force garbage collection after deleting large arrays
         
         # Check for normalization errors
         errors = {
-            'distance': disto_err,
-            'hydrophobicity': hydro_err,
             'vdw_attractive': vdw_att_err,
             'electronic_repulsive': vdw_rep_err,
             'electrostatic_attractive': es_att_err,
@@ -257,14 +320,14 @@ class ProteogramV2:
         # Create upper and lower triangle
         try:
             final_upper = np.dstack(
-                [norm_vdw_att_map, norm_vdw_rep_map, norm_disto_map])
+                [norm_vdw_att_map, norm_vdw_rep_map, hydro_diff_map])
             final_lower = np.rot90(np.dstack(
-                [norm_es_att_map, norm_es_rep_map, norm_hydro_map]),
+                [norm_es_att_map, norm_es_rep_map, hydro_mean_map]),
                 2
             )
             final_data = final_upper + final_lower
             # Clear intermediate arrays
-            del norm_disto_map, norm_hydro_map, norm_vdw_att_map, norm_vdw_rep_map
+            del hydro_diff_map, hydro_mean_map, norm_vdw_att_map, norm_vdw_rep_map
             del norm_es_att_map, norm_es_rep_map, final_upper, final_lower
             gc.collect()  # Force garbage collection after large array operations
             if return_simulated_pdb:
@@ -332,40 +395,18 @@ class ProteogramV2:
                 distogram[i, j] = ca_atoms[i] - ca_atoms[j]
         return distogram
 
-    def calc_hydrophobicity_map(self, sequence, disto_map):
-        """Calculate the hydrophobicity difference map.
+    def calc_hydrophobicity_maps(self, floor=CONTACT_FLOOR):
+        """Hydrophobicity difference and mean maps for this chain.
 
-        Computes the absolute difference in hydrophobicity values between
-        residue pairs that are within the atom distance cutoff.
-
-        Args:
-            sequence (str): Amino acid sequence of the protein.
-            disto_map (numpy.ndarray): Distance matrix from calc_dist_matrix.
+        Uses the crystal-structure Cα distances (calc_dist_matrix) and
+        self.calpha_atom_distance_cutoff; see hydrophobicity_pair_maps.
 
         Returns:
-            numpy.ndarray: A matrix of shape (len(sequence), len(sequence))
-                containing hydrophobicity delta values for residue pairs
-                within the distance cutoff.
+            tuple(numpy.ndarray, numpy.ndarray): (difference, mean), uint8,
+                shape (len(sequence), len(sequence)), upper triangle only.
         """
-        hydro_map = np.zeros((len(sequence), len(sequence)))
-
-        for row in range(len(sequence)):
-            for col in range(row+1, len(sequence)):
-                # If residues less than cutoff num of Angstroms
-                if disto_map[row,col] < self.calpha_atom_distance_cutoff:
-                    try:
-                        row_val = np.abs(HYDROPHOBICITY_LIST[sequence[row]])
-                        col_val = np.abs(HYDROPHOBICITY_LIST[sequence[col]])
-                        delta = np.abs(row_val - col_val)
-                    # Throw exception when can't retrieve hydrophobicity
-                    except:
-                        delta = 0
-                    hydro_map[row,col] = delta
-                    # If on the diag, set to 0
-                    if row == col:
-                        hydro_map[row,col] = 0
-
-        return hydro_map
+        return hydrophobicity_pair_maps(self.sequence, self.calc_dist_matrix(),
+                                        cutoff=self.calpha_atom_distance_cutoff, floor=floor)
 
     def set_sequence(self):
         """Set the protein sequence from the PDB structure.

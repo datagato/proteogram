@@ -1,6 +1,6 @@
 [project]
 name = "proteogram"
-version = "0.0.4"
+version = "0.0.5"
 description = "Protein structure to image manipulation and analysis."
 requires-python = ">=3.11"
 dependencies = [

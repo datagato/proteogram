@@ -425,7 +425,7 @@ This matrix multiply aggregates all bead-pair contributions (BB–BB, BB–SC, S
 
 ### Distance Matrix
 
-The distance map uses **BB bead positions only**, providing a residue-level backbone distance matrix analogous to the Cα distance matrix in `ProteogramV2`:
+The distance map uses **BB bead positions only**, providing a residue-level backbone distance matrix analogous to the Cα distance matrix in `ProteogramV2`. It is returned by the pipeline but is no longer a channel of the Proteogram image (the upper blue channel is now the hydrophobicity difference, computed from crystal-structure Cα distances):
 
 $$d_{ij}^{\text{BB}} = \|\vec{r}_{BB,i} - \vec{r}_{BB,j}\| \times 10 \quad \text{(Å)}$$
 

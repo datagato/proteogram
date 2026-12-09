@@ -40,10 +40,10 @@ import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
 
-# Channel keys are the --drop_channels names, which still use the old layout's
-# names. In the diff-mean images (new_experiment_diff-mean) upper blue
-# ('distance') holds the hydrophobicity difference |h_i - h_j| and lower blue
-# ('hydrophobicity') the hydrophobicity mean (h_i + h_j)/2, so only the labels change.
+# Channel keys are the --drop_channels names, which keep the earlier layout's
+# names: upper blue ('distance') holds the hydrophobicity difference
+# |h_i - h_j| and lower blue ('hydrophobicity') the hydrophobicity mean
+# (h_i + h_j)/2 (proteogram/v2/proteogram.py), so only the labels say so.
 CHANNELS = ['vdw_attractive', 'vdw_repulsive', 'distance', 'elec_attractive', 'elec_repulsive',
             'hydrophobicity']
 LABELS = {'full': 'Full model', 'vdw_attractive': 'VdW attractive', 'vdw_repulsive': 'VdW repulsive',

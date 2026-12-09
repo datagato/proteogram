@@ -565,10 +565,10 @@ def pair_figure(path, qid, tid, rel, d, nat_q, nat_t, map_q, map_t, links, reg_q
 
 
 CHANNEL_COLORS = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300']
-# Display labels for sm.CHANNELS, in that order. The internal names still use the
-# old layout ('distance', 'hydrophobicity'); in the diff-mean images
-# (new_experiment_diff-mean) upper blue holds the hydrophobicity difference
-# |h_i - h_j| and lower blue the hydrophobicity mean (h_i + h_j)/2.
+# Display labels for sm.CHANNELS, in that order. The internal names keep the
+# earlier layout's names ('distance', 'hydrophobicity'); upper blue holds the
+# hydrophobicity difference |h_i - h_j| and lower blue the hydrophobicity mean
+# (h_i + h_j)/2 (proteogram/v2/proteogram.py).
 CHANNEL_LABELS = ['VdW attractive', 'VdW repulsive', 'Hydrophobicity diff.',
                   'Elec. attractive', 'Elec. repulsive', 'Hydrophobicity mean']
 DIVERGE = LinearSegmentedColormap.from_list('div', ['#2a78d6', '#f2f1ee', '#eb6834'])

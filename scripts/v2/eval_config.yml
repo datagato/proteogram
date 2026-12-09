@@ -1,0 +1,24 @@
+# Base config for eval_batch.sh (search + retrieval eval + GO eval of one model).
+# eval_batch.sh copies this file per model and sets model_file, embed_file,
+# proteogram_sim_results, search_images_dir and proteograms_for_sim_dir, so those
+# keys are left out here. Paths are relative to scripts/v2.
+
+top_k: 10
+scope_level: 'superfamily'
+
+# Evaluation corpus (1,707 domains: test queries + novel superfamilies + corpus)
+scope_eval_set: '../data/cdhits_protein_lists/scope2.08_all_40_pdb_filtered_cg/heldout_family_eval_corpus_list_level-superfamily_holdout-family_seed0_max_image_size500_clean_blast0.001_eval_min_train20_ood-superfamily0.3.lst'
+scope_cla_file: '../data/dir.cla.scope.2.08-stable.txt'
+scope_des_file: '../data/dir.des.scope.2.08-stable.txt'
+scope_hie_file: '../data/dir.hie.scope.2.08-stable.txt'
+scope_structures_dir: '../data/pdbstyle-2.08/'
+
+# Baselines on the same corpus (structure-based, independent of the Proteograms)
+gtalign_results_dir: '../data/cdhits_protein_lists/scope2.08_all_40_pdb_filtered_cg/gtalign_out_heldout_family_eval_corpus_list_level-superfamily_holdout-family_seed0_max_image_size500_clean_blast0.001_eval_min_train20_ood-superfamily0.3'
+usalign_results: '../data/cdhits_protein_lists/scope2.08_all_40_pdb_filtered_cg/usalign_out_on_heldout_family_eval_corpus_list_level-superfamily_holdout-family_seed0_max_image_size500_clean_blast0.001_eval_min_train20_ood-superfamily0.3_structures.tsv'
+foldseek_results: '../data/cdhits_protein_lists/scope2.08_all_40_pdb_filtered_cg/foldseek_out_heldout_family_eval_corpus_list_level-superfamily_holdout-family_seed0_max_image_size500_clean_blast0.001_eval_min_train20_ood-superfamily0.3.tsv'
+
+# GO evaluation (evaluate_go_v2.py)
+annot_file: '../data/annot_files/ProteogramData_RCSB_PDBe_AnnotationsLookup_scope2.08_all_40_pdb_filtered_cg_Chains-2.tsv'
+go_obo_file: '../data/go/go-basic.obo'
+goslim_obo_file: '../data/go/goslim_generic.obo'

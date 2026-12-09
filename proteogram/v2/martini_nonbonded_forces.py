@@ -1271,7 +1271,7 @@ class MartiniNonBondedForceModel:
 
         # ── BB–BB distance matrix (N×N), upper triangle, k=3 exclusion ───────
         # Uses backbone bead positions only — matches the Cα-bead convention and
-        # provides the distance map for ProteogramV2.calc_hydrophobicity_map.
+        # provides the distance map returned by the pipeline (no longer part of the image; the hydrophobicity maps use crystal Cα distances).
         bb_pos  = pos_prot[self._bb_bead_indices]
         bb_diff = bb_pos[:, np.newaxis, :] - bb_pos[np.newaxis, :, :]
         bb_dist = np.sqrt(np.einsum('ijk,ijk->ij', bb_diff, bb_diff))
