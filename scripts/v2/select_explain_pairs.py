@@ -21,8 +21,9 @@ evaluate_methods_v2.py:
 
 Each pair also gets the references explain_similarity_maps.py uses for its
 contrastive maps and target-vs-decoy test: query_decoy / target_decoy (each
-side's highest-ranked corpus member from another fold, other than the pair's
-partner). centered_cosine / centered_rank give the pair's cos(q - mu, t - mu)
+side's highest-ranked corpus member from a fold other than both the pair's
+folds, so the decoy is a hard negative for the pair and not a near-copy of
+the partner). centered_cosine / centered_rank give the pair's cos(q - mu, t - mu)
 (mu = corpus mean embedding) and the target's rank under it: the centered_cos
 map splits that score, so read it only where centered_rank is close to
 search_rank.
@@ -52,6 +53,26 @@ from proteogram.common import read_yaml
 from proteogram.v2 import similarity_maps as sm
 
 ALIGNERS = ('GTalign', 'USalign', 'Foldseek')
+
+
+def pick_decoy(i, partner, order, fold, S):
+    """The hardest negative for corpus member i given its pair partner.
+
+    The highest-scoring member that shares a fold with neither i nor partner,
+    or None if there is none. Excluding the partner's fold (not only i's) is
+    what makes the target-vs-decoy test comparable between strata: for a pair
+    that shares a fold this is the same as "another fold, not the partner",
+    but for a wrong-fold hit the partner's fold is a different fold from i's,
+    so the old rule could return a protein from the partner's own fold and the
+    test then compared two proteins of the same kind.
+
+    order: per-row indices sorted by decreasing similarity; fold: fold label
+    per member; S: similarity matrix with -inf on the diagonal.
+    """
+    for j in order[i]:
+        if fold[j] not in (fold[i], fold[partner]) and np.isfinite(S[i, j]):
+            return j
+    return None
 
 
 def main():
@@ -188,19 +209,22 @@ def main():
     out = out.sort_values(['priority', 'stratum'], ascending=[False, True], kind='stable')
 
     # ---- references for the contrastive maps and the target-vs-decoy test
-    # query_decoy: the query's highest-ranked corpus member from another fold (a hard
-    # negative; not the target). target_decoy: the same for the target (not the query).
+    # query_decoy: the query's highest-ranked corpus member from a fold other than
+    # BOTH the query's and the partner's (a hard negative). target_decoy: the same
+    # for the target. Excluding the partner's fold as well as the pair's own keeps
+    # the test comparable across strata: when the pair shares a fold (the good hits)
+    # the two rules agree, but for a wrong-fold hit the old rule returned the
+    # runner-up from the target's own fold, so "target vs decoy" compared two
+    # proteins of the same kind and the resulting AUROC was noise. See the decoy
+    # fold-overlap check printed below.
     # centered_cosine: cos(q - mu, t - mu), a different score from the search cosine;
     # centered_rank: where it ranks the target.
     Ec = torch.nn.functional.normalize(E.double() - E.double().mean(0), dim=1)
     Sc = (Ec @ Ec.T).numpy()
     np.fill_diagonal(Sc, -np.inf)
 
-    def decoy(i, avoid):
-        for j in order[i]:
-            if fold[j] != fold[i] and j != avoid and np.isfinite(S[i, j]):
-                return j
-        return None
+    def decoy(i, partner):
+        return pick_decoy(i, partner, order, fold, S)
 
     def references(df):
         refs = []
@@ -216,6 +240,13 @@ def main():
         return pd.concat([df.reset_index(drop=True), pd.DataFrame(refs)], axis=1)
 
     out = references(out)
+    fold_of = dict(zip(ids, fold))
+    for side, other in (('query_decoy', 'target'), ('target_decoy', 'query')):
+        bad = sum(1 for d, o in zip(out[side], out[other])
+                  if d and fold_of.get(d) == fold_of.get(o))
+        missing = int((out[side] == '').sum())
+        print(f'{side}: in the partner\'s fold for {bad} of {len(out)} pairs'
+              f'{f", none found for {missing}" if missing else ""}')
     oc = np.argsort(-Sc, axis=1, kind='stable')
     msg = (f'Centered cosine vs search ranking (whole corpus): same top-1 for '
            f'{(oc[:, 0] == order[:, 0]).mean():.3f} of queries, top-10 overlap '

@@ -22,7 +22,8 @@ What it computes per pair
   this target". Two kinds of map answer the second question:
     * contrastive (exact splits of a score difference):
         contrast_decoy  cos(q, t) - cos(q, decoy): why the target beats the
-                        query's best-scoring protein from another fold
+                        query's best-scoring protein from a fold other than
+                        both the query's and the target's
                         (pairs_file columns query_decoy / target_decoy)
         contrast_bg     cos(q, t) - mean cos(q, corpus) (--contrast_file, the
                         mean of unit corpus embeddings)
@@ -51,7 +52,8 @@ What it computes per pair
   Every residue map (exact, centered, contrast_*, correspondence) gets the
   same tests, which a map must pass to be read as pair-specific:
     * target-vs-decoy test (disc_auroc_<map>): the query is also aligned to
-      its decoy (query_decoy, its best-scoring protein from another fold).
+      its decoy (query_decoy, its best-scoring protein from a fold other
+      than both the query's and the target's).
       Do the query residues aligned to the target but not the decoy score
       above those aligned to the decoy but not the target? A map that ignores
       the partner gives ~0.5. Contact count scored the same way
@@ -1183,8 +1185,9 @@ def main():
         print('\nMap tests (query side, medians).'
               '\n  auroc: aligned-core AUROC; vs_degree: margin over contact count (target-blind).'
               '\n  disc: target-vs-decoy AUROC: do residues aligned to the target but not to the decoy'
-              ' (the query\'s best-scoring other-fold protein) score above those aligned to the decoy'
-              ' but not the target? 0.5 = the map ignores which partner it is explaining.'
+              ' (the query\'s best-scoring protein from a fold other than both the query\'s and the'
+              ' target\'s) score above those aligned to the decoy but not the target? 0.5 = the map'
+              ' ignores which partner it is explaining.'
               '\n  A map is pair-specific when disc > 0.5 (small p_disc) and beats contact count'
               ' scored the same way (disc_vs_degree > 0, small p_disc_degree).'
               '\n  partial: disc after removing the map\'s rank trend on contact count; > 0.5 (small'
