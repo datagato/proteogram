@@ -29,6 +29,7 @@ cd "$(dirname "$0")" || exit 1
 source batch_common.sh
 
 TAG=${TAG:-resize500-scratch}
+use_energy_images "$TAG" || exit 1   # a -<scheme> TAG searches that scheme's images
 SUMMARY=$TRAIN_LOGS/${TAG}_summary.tsv
 for f in "$SUMMARY" eval_config.yml "$EVAL_CORPUS" "$TRAIN_LIST" "$QUERY_TYPES" "$TSV"; do
   [ -f "$f" ] || { echo "Missing: $f" >&2; exit 1; }

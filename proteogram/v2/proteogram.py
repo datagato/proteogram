@@ -11,12 +11,17 @@ twice, once in each triangle.
                                          B hydrophobicity mean (h_i + h_j) / 2
 
 The four energies come from a short MD simulation (NonBondedForceModel) and are
-min-max scaled per image. The two hydrophobicity channels are on a fixed scale
+scaled to 0-255 by scale_energy_maps: by default per image (clipped at the 99th
+percentile of non-zero values for Martini, then min-max), or on a fixed,
+corpus-wide linear or asinh scale (energy_scaling; see scale_energy_map and
+fit_energy_scaling). The two hydrophobicity channels are on a fixed scale
 (see hydrophobicity_pair_maps), so the same residue pair has the same value in
 every protein. Internally (similarity_maps.CHANNELS, --drop_channels) the two
 blue channels keep their historical names, 'distance' (upper) and
 'hydrophobicity' (lower)."""
 
+import json
+import os
 import numpy as np
 import warnings
 import gc
@@ -75,6 +80,188 @@ def hydrophobicity_pair_maps(sequence, dist_matrix, cutoff=10.0, floor=CONTACT_F
         v = np.where(contact, floor + (1 - floor) * v, 0.0)
         maps.append(np.round(np.clip(v, 0, 1) * 255).astype(np.uint8))
     return maps[0], maps[1]
+
+
+# ---------------------------------------------------------------------------
+# Energy channel scaling
+# ---------------------------------------------------------------------------
+# Raw energy matrices, in the order (and with the keys) used for the .npz files
+# and the energy_scaling constants. Attractive energies are <= 0; they are
+# scaled as magnitudes, so that no interaction is 0 (dark) in every channel.
+ENERGY_CHANNELS = ('vdw_att', 'vdw_rep', 'es_att', 'es_rep')
+# 'p99'    per image: clip at the 99th percentile of non-zero values, then
+#          min-max (the Martini default).
+# 'minmax' per image: min-max without clipping (the atomistic default).
+# 'fixed'  one scale for every image: magnitude / clip, clipped to [0, 1].
+# 'asinh'  one scale for every image: asinh(m / scale) / asinh(clip / scale),
+#          clipped to [0, 1]; about linear below `scale` and logarithmic above,
+#          so the bulk of weak contacts is not crushed toward 0 by the tail.
+ENERGY_SCHEMES = ('p99', 'minmax', 'fixed', 'asinh')
+PER_IMAGE_SCHEMES = ('p99', 'minmax')
+# Name of the constants file written next to a rescaled image folder; the
+# trainer copies it into the checkpoint meta ('energy_scaling') so that
+# query-time Proteograms are scaled the same way.
+ENERGY_SCALING_FILE = 'energy_scaling.json'
+# Error-dict keys reported by calculate_proteogram, per channel.
+_ENERGY_ERROR_KEYS = {'vdw_att': 'vdw_attractive', 'vdw_rep': 'vdw_repulsive',
+                      'es_att': 'electrostatic_attractive', 'es_rep': 'electrostatic_repulsive'}
+
+
+def energy_magnitudes(raw):
+    """Non-negative magnitudes of the raw energy maps, as float64.
+
+    Attractive maps (<= 0) are negated via abs(); repulsive maps are >= 0 and are
+    used as they are (negative round-off is clipped to 0). Values are first
+    cast to float32, the precision the .npz files store, so a Proteogram made
+    in the MD run and one rebuilt from its .npz are identical.
+    """
+    out = {}
+    for k in ENERGY_CHANNELS:
+        a = np.asarray(raw[k], dtype=np.float32).astype(np.float64)
+        out[k] = np.abs(a) if k.endswith('_att') else np.clip(a, 0, None)
+    return out
+
+
+def scale_energy_map(mag, scheme='p99', clip=None, scale=None):
+    """Scale one magnitude map (>= 0) to uint8 [0, 255].
+
+    Args:
+        mag (numpy.ndarray): energy magnitudes, 0 = no interaction.
+        scheme (str): one of ENERGY_SCHEMES.
+        clip (float | None): 'fixed'/'asinh': magnitude mapped to 255.
+        scale (float | None): 'asinh': the linear-to-log transition.
+
+    Returns:
+        tuple(numpy.ndarray, str): uint8 map and an error message ('' if none).
+    """
+    if scheme == 'p99':
+        return ProteogramV2.normalize_map(mag, percentile=99)
+    if scheme == 'minmax':
+        return ProteogramV2.normalize_map(mag, percentile=None)
+    err = ''
+    try:
+        if scheme == 'fixed':
+            if not clip or clip <= 0:
+                raise ValueError(f"'fixed' needs clip > 0, got {clip}")
+            v = mag / clip
+        elif scheme == 'asinh':
+            if not clip or clip <= 0 or not scale or scale <= 0:
+                raise ValueError(f"'asinh' needs clip > 0 and scale > 0, got {clip}, {scale}")
+            v = np.arcsinh(mag / scale) / np.arcsinh(clip / scale)
+        else:
+            raise ValueError(f'unknown energy scheme {scheme!r} (expected one of {ENERGY_SCHEMES})')
+        out = np.round(np.clip(v, 0, 1) * 255).astype(np.uint8)
+    except Exception as e:  # noqa: BLE001 - reported like normalize_map
+        err = f'Problem scaling map: {e}'
+        out = np.zeros(np.shape(mag), dtype=np.uint8)
+    return out, err
+
+
+def scale_energy_maps(raw, energy_scaling=None, cg_method='martini'):
+    """Scale the four raw energy maps to uint8 channels.
+
+    Args:
+        raw (dict): ENERGY_CHANNELS -> raw energy matrix (attractive <= 0).
+        energy_scaling (dict | None): {'scheme': ..., 'channels': {key: {'clip':
+            ..., 'scale': ...}}}, as written by fit_energy_scaling. None keeps
+            the per-image default: 'p99' for Martini, 'minmax' for atomistic.
+        cg_method (str | None): used only to pick that default.
+
+    Returns:
+        tuple(dict, dict): ENERGY_CHANNELS -> uint8 map, and an error dict
+            (calculate_proteogram's keys) holding only the channels that failed.
+    """
+    if energy_scaling is None:
+        scheme, consts = ('p99' if cg_method == 'martini' else 'minmax'), {}
+    else:
+        scheme = energy_scaling['scheme']
+        consts = energy_scaling.get('channels', {})
+        if scheme not in PER_IMAGE_SCHEMES and set(consts) != set(ENERGY_CHANNELS):
+            raise ValueError(f"energy_scaling for {scheme!r} needs constants for {ENERGY_CHANNELS}")
+    mags = energy_magnitudes(raw)
+    maps, errors = {}, {}
+    for k in ENERGY_CHANNELS:
+        c = consts.get(k, {})
+        maps[k], err = scale_energy_map(mags[k], scheme, clip=c.get('clip'), scale=c.get('scale'))
+        if err:
+            errors[_ENERGY_ERROR_KEYS[k]] = err
+    return maps, errors
+
+
+def stack_proteogram(energy_maps, hydro_diff_map, hydro_mean_map):
+    """Stack the uint8 maps into the N x N x 3 Proteogram (module docstring)."""
+    upper = np.dstack([energy_maps['vdw_att'], energy_maps['vdw_rep'], hydro_diff_map])
+    lower = np.rot90(np.dstack([energy_maps['es_att'], energy_maps['es_rep'], hydro_mean_map]), 2)
+    return upper + lower
+
+
+def save_raw_energies(path, raw, sequence, cg_method):
+    """Write the raw energy matrices (float32) and their sequence to a .npz."""
+    np.savez_compressed(
+        path, sequence=np.array(sequence), cg_method=np.array(cg_method or 'atomistic'),
+        **{k: np.asarray(raw[k], dtype=np.float32) for k in ENERGY_CHANNELS})
+
+
+def load_raw_energies(path):
+    """Read a .npz from save_raw_energies: (raw dict, sequence, cg_method)."""
+    with np.load(path) as z:
+        raw = {k: z[k] for k in ENERGY_CHANNELS}
+        seq = str(z['sequence'])
+        method = str(z['cg_method'])
+    return raw, seq, (None if method == 'atomistic' else method)
+
+
+def fit_energy_scaling(npz_files, scheme, clip_pct=99.9, scale_pct=50.0,
+                       max_values_per_protein=20000, seed=0):
+    """Fit corpus-wide constants for the 'fixed' or 'asinh' scheme.
+
+    Pools the non-zero magnitudes of each channel over npz_files (pass the
+    training proteins only, so validation and test don't shape the scale),
+    with at most max_values_per_protein values drawn per protein so large
+    proteins don't dominate. clip is the clip_pct percentile; scale ('asinh')
+    is the scale_pct percentile.
+
+    Returns:
+        dict: {'scheme', 'channels': {key: {'clip', 'scale'}}, 'fit': {...}},
+            JSON-serializable, ready for scale_energy_maps / ENERGY_SCALING_FILE.
+    """
+    if scheme not in ('fixed', 'asinh'):
+        raise ValueError(f"only 'fixed' and 'asinh' are fitted, got {scheme!r}")
+    rng = np.random.default_rng(seed)
+    pooled = {k: [] for k in ENERGY_CHANNELS}
+    n = 0
+    for f in npz_files:
+        raw, _, _ = load_raw_energies(f)
+        for k, m in energy_magnitudes(raw).items():
+            v = m[m > 0]
+            if len(v) > max_values_per_protein:
+                v = rng.choice(v, max_values_per_protein, replace=False)
+            pooled[k].append(v)
+        n += 1
+    if n == 0:
+        raise ValueError('no .npz files to fit on')
+    channels = {}
+    for k in ENERGY_CHANNELS:
+        v = np.concatenate(pooled[k]) if pooled[k] else np.array([])
+        if len(v) == 0:
+            raise ValueError(f'channel {k} has no non-zero values in the fit set')
+        c = {'clip': float(np.percentile(v, clip_pct))}
+        if scheme == 'asinh':
+            c['scale'] = float(np.percentile(v, scale_pct))
+        c['n_values'] = int(len(v))
+        channels[k] = c
+    return {'scheme': scheme, 'channels': channels,
+            'fit': {'n_proteins': n, 'clip_pct': clip_pct, 'scale_pct': scale_pct,
+                    'max_values_per_protein': max_values_per_protein, 'seed': seed}}
+
+
+def read_energy_scaling(image_dir):
+    """The energy_scaling dict stored next to a Proteogram folder, or None."""
+    path = os.path.join(image_dir, ENERGY_SCALING_FILE)
+    if not os.path.isfile(path):
+        return None
+    with open(path) as fh:
+        return json.load(fh)
 
 
 class ProteogramV2:
@@ -190,7 +377,9 @@ class ProteogramV2:
                              debug: bool = False,
                              subtract_solvent_energies: bool = True,
                              memory_efficient: bool = False,
-                             cg_method: str | None = 'use_instance'):
+                             cg_method: str | None = 'use_instance',
+                             energy_scaling: dict | None = None,
+                             keep_raw_energies: bool = False):
         """Calculate the proteogram maps.
 
         Computes the Van der Waals and electrostatic maps (MD) and the
@@ -211,6 +400,13 @@ class ProteogramV2:
             cg_method (str | None): Override the instance-level cg_method for
                 this call. 'martini' or None (atomistic). The sentinel
                 'use_instance' (default) falls back to self.cg_method.
+            energy_scaling (dict | None): fixed energy scale for the four
+                energy channels (see scale_energy_maps; e.g. a model's
+                checkpoint meta['energy_scaling']). None (default) keeps the
+                per-image scaling the reported models were trained on.
+            keep_raw_energies (bool): If True, keep the raw energy matrices
+                (float32) in self.raw_energies, for save_raw_energies. Default:
+                False (self.raw_energies is set to None).
 
         Returns:
             tuple: A tuple containing:
@@ -280,59 +476,40 @@ class ProteogramV2:
         # on a fixed scale already (uint8), so they are not min-max scaled.
         hydro_diff_map, hydro_mean_map = self.calc_hydrophobicity_maps()
 
-        # Normalize the energy maps to [0-255].
-        # Attractive energy maps (vdw_att, es_att) have values ≤ 0; zero means no
-        # interaction and would otherwise normalize to 255 (brightest), flooding the
-        # image with spurious signal. Taking abs() first makes zero → 0 (dark = no
-        # interaction) and large magnitude → bright, which is the correct convention.
-        # Repulsive maps (vdw_rep, es_rep) are already ≥ 0 so zero naturally
-        # normalizes to 0 — no transformation needed for those.
-        # For CG (Martini) the hard 1.1 nm cutoff creates many exact zeros; clipping
-        # at the 99th percentile of non-zero values before normalizing spreads the
-        # dynamic range across the actual interaction region rather than letting a few
-        # outlier pairs compress everything else toward black.
-        # TODO: before the next generation run, also save the raw energy matrices
-        # (vdw_e_att, vdw_e_rep, es_e_att, es_e_rep) as a compressed .npz next to
-        # the PNG, so the energy scaling can be changed later by re-patching the
-        # images (like scripts/v2/patch_hydro_channels.py) instead of rerunning MD.
-        _pct = 99 if method == 'martini' else None
-        norm_vdw_att_map, vdw_att_err = self.normalize_map(np.abs(vdw_e_att), percentile=_pct)
-        norm_vdw_rep_map, vdw_rep_err = self.normalize_map(vdw_e_rep, percentile=_pct)
-        norm_es_att_map, es_att_err = self.normalize_map(np.abs(es_e_att), percentile=_pct)
-        norm_es_rep_map, es_rep_err = self.normalize_map(es_e_rep, percentile=_pct)
-        
+        # Scale the energy maps to [0-255] (scale_energy_maps). Attractive maps
+        # (vdw_att, es_att) are <= 0 and are scaled as magnitudes, so that no
+        # interaction is 0 (dark) rather than the brightest value. With no
+        # energy_scaling, each image is scaled on its own: for CG (Martini),
+        # where the hard 1.1 nm cutoff creates many exact zeros, clipped at the
+        # 99th percentile of non-zero values and then min-max scaled. A fixed
+        # energy_scaling puts every image on one corpus-wide scale instead.
+        raw = {'vdw_att': vdw_e_att, 'vdw_rep': vdw_e_rep,
+               'es_att': es_e_att, 'es_rep': es_e_rep}
+        self.raw_energies = ({k: np.asarray(v, dtype=np.float32) for k, v in raw.items()}
+                             if keep_raw_energies else None)
+        try:
+            energy_maps, errors = scale_energy_maps(raw, energy_scaling, cg_method=method)
+        except Exception as e:  # e.g. malformed energy_scaling
+            if return_simulated_pdb:
+                return None, {'Error scaling energies': str(e)}, simulated_pdb
+            return None, {'Error scaling energies': str(e)}
+
         # Clear the original energy maps to save memory. The MD distance map is
         # no longer part of the image.
-        del disto_map, vdw_e_att, vdw_e_rep, es_e_att, es_e_rep
+        del raw, disto_map, vdw_e_att, vdw_e_rep, es_e_att, es_e_rep
         del pipeline_result
         gc.collect()  # Force garbage collection after deleting large arrays
-        
-        # Check for normalization errors
-        errors = {
-            'vdw_attractive': vdw_att_err,
-            'electronic_repulsive': vdw_rep_err,
-            'electrostatic_attractive': es_att_err,
-            'electrostatic_repulsive': es_rep_err
-        }
-        # Filter to only include actual errors
-        errors = {k: v for k, v in errors.items() if v}
-                
+
         # Create upper and lower triangle
         try:
-            final_upper = np.dstack(
-                [norm_vdw_att_map, norm_vdw_rep_map, hydro_diff_map])
-            final_lower = np.rot90(np.dstack(
-                [norm_es_att_map, norm_es_rep_map, hydro_mean_map]),
-                2
-            )
-            final_data = final_upper + final_lower
+            final_data = stack_proteogram(energy_maps, hydro_diff_map, hydro_mean_map)
             # Clear intermediate arrays
-            del hydro_diff_map, hydro_mean_map, norm_vdw_att_map, norm_vdw_rep_map
-            del norm_es_att_map, norm_es_rep_map, final_upper, final_lower
+            del hydro_diff_map, hydro_mean_map, energy_maps
             gc.collect()  # Force garbage collection after large array operations
+            # A channel that failed to scale is all zeros; report it.
             if return_simulated_pdb:
-                return final_data, None, simulated_pdb
-            return final_data, None
+                return final_data, (errors or None), simulated_pdb
+            return final_data, (errors or None)
         except Exception as e:
             gc.collect()  # Force garbage collection even on error
             if return_simulated_pdb:

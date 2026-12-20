@@ -148,6 +148,7 @@ import torchvision.transforms as transforms
 from proteogram.common import read_yaml, find_proteogram_images
 from proteogram.v2 import HierarchicalTripletLoss, HierarchicalPKSampler, MultiLevelCELoss, SCOPE_LEVELS
 from proteogram.v2.similarity_maps import CHANNEL_NAMES, channels_present, mask_channels
+from proteogram.v2.proteogram import ENERGY_SCALING_FILE, read_energy_scaling
 
 
 matplotlib.use('agg')
@@ -1528,6 +1529,17 @@ if __name__ == '__main__':
 
     config = read_yaml('config.yml')
     root_dir = args.data_dir or config['training_data_dir']
+    # Energy scaling of these images (rescale_energy_channels.py writes
+    # energy_scaling.json into the folder). None = the per-image default. It is
+    # saved in the checkpoint meta so query-time Proteograms are scaled the same
+    # way, and tags the model file so schemes don't overwrite each other.
+    energy_scaling = read_energy_scaling(root_dir)
+    if energy_scaling:
+        print(f"Energy scaling: {energy_scaling['scheme']} ({ENERGY_SCALING_FILE} in {root_dir})")
+    # Tagged whenever the folder has a scaling file, p99 included: a p99 control
+    # rebuilt from a new MD run must not share a file name with (and so be
+    # skipped for, or overwrite) a model trained on the original images.
+    _energy_tag = f"_energy-{energy_scaling['scheme']}" if energy_scaling else ''
     # Get level from command line or config, with command line taking precedence. Default to 'class' if neither is provided.
     level = args.level or config.get('scope_level', 'class')
 
@@ -1960,7 +1972,7 @@ if __name__ == '__main__':
         _scratch_tag = '' if args.pretrained else '_scratch'
         suffix = (f'_{args.model}{_scratch_tag}_lr{lr}_bs{args.triplet_p * args.triplet_k}_e{epochs_trained}_'
                   f'seed{args.seed}_max_image_size{args.max_image_size}_{_grid_tag}_'
-                  f'{size_tag}_loss-triplet_hierarchy_'
+                  f'{size_tag}_loss-triplet_hierarchy{_energy_tag}_'
                   f'embeddim{args.embed_dim}_famPatK{test_patk["family"]:.3f}')
 
         # 'mean' isn't a per-epoch dict key (val_patk_history entries are keyed
@@ -1996,6 +2008,7 @@ if __name__ == '__main__':
                 # max_image_size only for legacy checkpoints that predate it.
                 'meta': {'kind': 'embedding', 'architecture': 'resnet18',
                          'embed_dim': args.embed_dim,
+                         'energy_scaling': energy_scaling,
                          'input_size': image_resize,
                          'max_image_size': args.max_image_size,
                          'resize': args.resize,
@@ -2127,6 +2140,7 @@ if __name__ == '__main__':
             loss_tag += f'_{args.sampling}'
         if drop_list:
             loss_tag += '_drop-' + '-'.join(drop_list)
+        loss_tag += _energy_tag
         model_tag = f'{args.model}_unfrozen{args.vit_unfrozen_blocks}' if args.model == 'vit' else args.model
         if args.model == 'resnet18' and not args.pretrained:
             model_tag += '_scratch'
@@ -2156,6 +2170,9 @@ if __name__ == '__main__':
             # keys so Img2Vec loads it like any other classifier checkpoint.
             meta = {'kind': 'classifier', 'architecture': args.model,
                     'input_size': image_resize,
+                    # Fixed energy scale of the training images (None = the
+                    # per-image default); query_similar_proteins.py applies it.
+                    'energy_scaling': energy_scaling,
                     'max_image_size': args.max_image_size,
                     'resize': args.resize,
                     'pretrained': args.pretrained,

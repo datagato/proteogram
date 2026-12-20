@@ -1,4 +1,5 @@
 from proteogram.v2 import ProteogramV2
+from proteogram.v2.proteogram import save_raw_energies
 import gc
 import glob
 import os
@@ -28,8 +29,26 @@ if __name__ == '__main__':
     parser.add_argument("--max_workers", "-w",
                         type=int,
                         default=None,
-                        help="Max number of workers for multiprocessing \
-                            (default: 0, all available nodes).")
+                        help="Not used: structures are processed one at a "
+                             "time. To run several at once, run several "
+                             "processes on parts of the list "
+                             "(create_proteograms_batch.sh).")
+    parser.add_argument('--limit_file',
+                        default=None,
+                        help="Ids to process, one per line (overrides "
+                             "config.yml limit_file).")
+    parser.add_argument('--structures_dir',
+                        default=None,
+                        help="Structure files (overrides config.yml "
+                             "scope_structures_dir).")
+    parser.add_argument('--output_dir',
+                        default=None,
+                        help="Output folder for the images (overrides "
+                             "config.yml all_proteograms_dir).")
+    parser.add_argument('--cg_method',
+                        choices=['martini', 'atomistic'],
+                        default=None,
+                        help="MD method (overrides config.yml cg_method).")
     parser.add_argument('--overwrite',
                         action='store_true',
                         help="Recreate / overwrite Proteograms.")    
@@ -67,6 +86,13 @@ if __name__ == '__main__':
                              "is the right default for both training and the "
                              "per-channel ablation study. Use jpg only to "
                              "reproduce datasets generated before the switch.")
+    parser.add_argument('--save_raw_energies',
+                        action='store_true',
+                        help="Also write the four raw energy matrices (float32) "
+                             "and the sequence to <name>.npz next to each "
+                             "image, so the energy channels can later be "
+                             "rescaled (rescale_energy_channels.py) without "
+                             "rerunning MD. Images are unchanged.")
     args = parser.parse_args()
 
     start = time()
@@ -94,10 +120,15 @@ if __name__ == '__main__':
     else:
         recreate = False
     config = read_yaml('config.yml')
-    limit_file = config['limit_file']
-    structures_dir = config['scope_structures_dir']
-    proteograms_output_dir = config['all_proteograms_dir']
-    cg_method = config.get('cg_method', None) or None
+    limit_file = args.limit_file or config['limit_file']
+    structures_dir = args.structures_dir or config['scope_structures_dir']
+    proteograms_output_dir = args.output_dir or config['all_proteograms_dir']
+    if args.cg_method:
+        cg_method = None if args.cg_method == 'atomistic' else args.cg_method
+    else:
+        cg_method = config.get('cg_method', None) or None
+    print(f'Limit file: {limit_file}\nStructures: {structures_dir}\n'
+          f'Output: {proteograms_output_dir}\nMD: {cg_method or "atomistic"}')
 
     # Only create proteograms for these structures in the input limit file
     limit_to_these_structs = []
@@ -207,13 +238,21 @@ if __name__ == '__main__':
                     return_simulated_pdb=True,
                     subtract_solvent_energies=True,
                     debug=args.debug,
-                    memory_efficient=args.memory_efficient)
+                    memory_efficient=args.memory_efficient,
+                    keep_raw_energies=args.save_raw_energies)
             else:
                 final_data, err = proteogram.calculate_proteogram(
                     subtract_solvent_energies=True,
                     debug=args.debug,
-                    memory_efficient=args.memory_efficient)
+                    memory_efficient=args.memory_efficient,
+                    keep_raw_energies=args.save_raw_energies)
                 simulated_pdb_stream = None
+
+            if args.save_raw_energies and final_data is not None and proteogram.raw_energies:
+                npz_file = os.path.splitext(image_file)[0] + '.npz'
+                save_raw_energies(npz_file, proteogram.raw_energies,
+                                  proteogram.sequence, cg_method)
+                proteogram.raw_energies = None
 
             print(f'Calculated Proteogram for {pdb_file} with error: {err}')
 
@@ -270,7 +309,10 @@ if __name__ == '__main__':
 
     if args.verbose:
         # Save problem pdbs to file
-        with open(os.path.join(proteograms_output_dir, 'problem_structures.txt'), 'w') as f:
+        # One file per limit file, so parallel processes don't overwrite each other.
+        _tag = os.path.splitext(os.path.basename(args.limit_file))[0] if args.limit_file else ''
+        with open(os.path.join(proteograms_output_dir,
+                               f'problem_structures{"_" + _tag if _tag else ""}.txt'), 'w') as f:
             for problem_file in problem_files:
                 f.write(problem_file + '\n')
 

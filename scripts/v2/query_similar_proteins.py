@@ -318,7 +318,14 @@ if __name__ == '__main__':
             f'outside allowed range [{proteogram.sequence_len_lower_cutoff}, '
             f'{proteogram.sequence_len_upper_cutoff}].')
 
-    final_data, err = proteogram.calculate_proteogram(subtract_solvent_energies=True)
+    # Scale the energy channels as the model's training images were: a fixed
+    # corpus-wide scale if the checkpoint records one (rescale_energy_channels.py),
+    # otherwise the per-image default.
+    energy_scaling = ckpt_meta.get('energy_scaling')
+    if energy_scaling:
+        print(f"Energy scaling from checkpoint: {energy_scaling['scheme']}")
+    final_data, err = proteogram.calculate_proteogram(subtract_solvent_energies=True,
+                                                      energy_scaling=energy_scaling)
     timings['Proteogram creation (MD + maps)'] = perf_counter() - _t0
     if err:
         print(f'Warning during proteogram calculation: {err}')

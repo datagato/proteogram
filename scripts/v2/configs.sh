@@ -34,12 +34,31 @@
 # sampling and retrieval-based early stopping. It has no auxiliary heads
 # (supported for ResNet18 only), so it differs from the reported model in the
 # architecture and in the auxiliary losses.
+#
+# Energy scaling: a final suffix -p99, -fixed or -asinh (e.g.
+# resize500-scratch-asinh) trains on the Proteograms whose four energy channels
+# were rebuilt with that scheme by rescale_energy_channels.py, in
+# $DATA/proteograms_v2_<scheme> (an IMAGES set by the caller wins). The settings
+# are otherwise those of the name without the suffix. -p99 is the control:
+# today's per-image scaling, rebuilt from the same MD run's raw energies, so it
+# differs from the plain name only by the run. eval_batch.sh, explain_batch.sh
+# and the ablation scripts pick the same images from the TAG or CONFIG
+# (use_energy_images in batch_common.sh). To compare the schemes:
+#   CONFIGS="resize500-scratch-p99 resize500-scratch-fixed resize500-scratch-asinh" \
+#     bash confirm_configs.sh
+# The trainer also tags model files _energy-<scheme> and stores the constants in
+# the checkpoint, which query_similar_proteins.py applies to new queries.
 
 set_config() {
   INPUT_SIZE=500; MODE=resize; BATCH_SIZE=32; LR=1e-3; LABEL_SMOOTHING=0.1
   AUX_HEADS=fold,class; AUX_WEIGHTS=1.0,0.25; SAMPLING=natural; PRETRAINED=yes
   MODEL=resnet18
-  local name=$1
+  local name=$1 scheme
+  scheme=$(energy_scheme_of "$name")
+  if [ -n "$scheme" ]; then
+    use_energy_images "$name" || return 1
+    name=${name%-$scheme}
+  fi
   if [ "${name%-scratch}" != "$name" ]; then
     PRETRAINED=no
     name=${name%-scratch}

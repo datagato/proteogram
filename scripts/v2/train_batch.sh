@@ -11,12 +11,16 @@
 #   CONFIG=resize500-scratch   configuration name from configs.sh (default: the
 #                      reported model, a randomly initialised ResNet18); drop -scratch
 #                      for ImageNet weights (resize500), or use -cnn for the
-#                      from-scratch ConvNet control (resize500-cnn)
+#                      from-scratch ConvNet control (resize500-cnn); add
+#                      -p99, -fixed or -asinh for rescaled energy channels
+#                      (resize500-scratch-asinh; images in
+#                      $DATA/proteograms_v2_<scheme>, see configs.sh)
 #   SEEDS="0"          seeds, space-separated (e.g. "0 1 2 3 4")
 #   DROP=...           channels to blank, comma-separated (--drop_channels), e.g.
 #                      DROP=distance or DROP=distance,hydrophobicity
 #   TAG=...            log name (default: CONFIG, plus _drop-<DROP> when DROP is set)
-#   IMAGES=...         training images (default: $DATA/proteograms_v2)
+#   IMAGES=...         training images (default: $DATA/proteograms_v2, or
+#                      $DATA/proteograms_v2_<scheme> for a -<scheme> CONFIG)
 #   EXTRA_ARGS="..."   more trainer arguments, appended as is
 #   DRY_RUN=1          print the commands without running them
 #   FORCE=1            retrain seeds that are already done
@@ -26,6 +30,7 @@
 # Examples:
 #   CONFIG=resize500-scratch SEEDS="0 1 2 3 4" bash train_batch.sh
 #   CONFIG=resize500-scratch SEEDS="0 1 2 3 4" DROP=vdw_attractive bash train_batch.sh
+#   CONFIG=resize500-scratch-asinh SEEDS="0 1 2" DROP=distance,hydrophobicity bash train_batch.sh
 #   CUDA_VISIBLE_DEVICES=1 CONFIG=resize352 SEEDS="3 4" bash train_batch.sh
 
 cd "$(dirname "$0")" || exit 1

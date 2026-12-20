@@ -41,7 +41,8 @@
 #                      contrast_bg, contrast_decoy, correspondence; the centered and
 #                      contrast maps are drawn signed, blue below 0, orange above)
 #   IMAGES=...         Proteogram images (default: $DATA/proteograms_v2, as in
-#                      batch_common.sh); structures and annotations come from
+#                      batch_common.sh, or $DATA/proteograms_v2_<scheme> for a
+#                      -<scheme> CONFIG such as resize500-scratch-asinh); structures and annotations come from
 #                      eval_config.yml, not config.yml
 #   PYTHON=python
 #
@@ -64,6 +65,7 @@ cd "$(dirname "$0")" || exit 1
 
 source batch_common.sh
 CONFIG=${CONFIG:-resize500-scratch}
+use_energy_images "$CONFIG" || exit 1   # a -<scheme> CONFIG explains on that scheme's images
 SEED=${SEED:-2}
 MODEL=${MODEL:-$(model_of "$CONFIG" "$SEED")}
 EVAL_DIR=${EVAL_DIR:-$(latest_run "$MODEL_RUNS/${CONFIG}_seed$SEED/eval")}

@@ -16,13 +16,16 @@
 #   PYTHON=python
 #
 # Outputs: model_runs/<CONFIG>_drop-<channels>_seed<s>/ (as eval_batch.sh), and
-#   $DATA/evaluation/ablation_runs/index.tsv and figures/.
+#   $DATA/evaluation/ablation_runs/index.tsv and figures/ (ablation_runs_<scheme>/
+#   for a -<scheme> CONFIG such as resize500-scratch-asinh, see configs.sh).
 
 cd "$(dirname "$0")" || exit 1
 source batch_common.sh
 
 CONFIG=${CONFIG:-resize500-scratch}
-OUT=$DATA/evaluation/ablation_runs
+use_energy_images "$CONFIG" || exit 1
+# A -<scheme> CONFIG gets its own folder, so the reported ablation is kept.
+OUT=$DATA/evaluation/ablation_runs${ENERGY_SCHEME:+_$ENERGY_SCHEME}
 INDEX=$OUT/index.tsv
 if [ -z "$CHANNELS" ]; then
   CHANNELS=$(ls "$TRAIN_LOGS/${CONFIG}"_drop-*_summary.tsv 2>/dev/null |
