@@ -6,12 +6,14 @@ These pin down the properties the docs rely on:
 - permutation Shapley converges to the exact values
 - channel_shapley's efficiency_residual is ~0 on a real (tiny) network
 - baseline-corrected Grad x Input gives ~zero attribution to neutral pixels
+- Grad-CAM weights the QUERY's activations, not the target's
 """
 
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from proteogram.v2.gradcam import NEUTRAL_PIXEL_VALUE, GradCAM
 from proteogram.v2.masking import (
@@ -197,3 +199,31 @@ def test_gradcam_compute_shape_and_range(net, arr):
     cam = gc.compute(_embed_tensor(arr), _embed_tensor(arr[::-1].copy()))
     assert cam.shape == (N, N)
     assert cam.min() >= 0.0 and cam.max() <= 1.0 + 1e-6
+
+
+def test_gradcam_uses_query_activations_not_target(arr):
+    """Regression: embedding the target must not overwrite the query's
+    activations captured by the forward hook."""
+    torch.manual_seed(0)
+    block = nn.Sequential(nn.Conv2d(3, 4, 3, padding=1), nn.ReLU())
+    head = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten())
+    model = nn.Sequential(block, head).eval()
+    q = _embed_tensor(arr)
+    t = _embed_tensor(np.roll(arr, 3, axis=0))
+
+    # Reference Grad-CAM built by hand from the query's own activations.
+    acts = block(q)
+    acts.retain_grad()
+    with torch.no_grad():
+        t_feat = model(t)
+    ref_cos = (F.normalize(head(acts), dim=1) * F.normalize(t_feat, dim=1)).sum()
+    ref_cos.backward()
+    cam = F.relu((acts.grad.mean(dim=(2, 3), keepdim=True)
+                  * acts.detach()).sum(dim=1))
+    expected = ((cam - cam.min()) / (cam.max() - cam.min())).squeeze().numpy()
+
+    heatmap, cos = GradCAM(model, device='cpu')._compute(q, t)
+    np.testing.assert_allclose(heatmap, expected, atol=1e-5)
+    assert cos == pytest.approx(float(ref_cos), abs=1e-6)
+    np.testing.assert_array_equal(GradCAM(model, device='cpu').compute(q, t),
+                                  heatmap)

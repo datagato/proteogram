@@ -253,10 +253,26 @@ class GradCAM:
             High values indicate residue pairs that most increased the cosine
             similarity between query and target.
         """
+        return self._compute(query_tensor, target_tensor)[0]
+
+    def _compute(
+        self,
+        query_tensor: torch.Tensor,
+        target_tensor: torch.Tensor,
+    ) -> tuple[np.ndarray, float]:
+        """:meth:`compute`, also returning the cosine similarity it differentiates."""
         activations: dict = {}
         gradients: dict = {}
 
-        # Register hooks
+        self.embed_net.eval()
+
+        # Embed the target BEFORE registering the hooks.  The forward hook
+        # records whatever passes through the target layer, so a target pass
+        # made while it is registered overwrites the query's activations and
+        # the map silently becomes query-gradients x target-activations.
+        with torch.no_grad():
+            t_feat = self.embed_net(target_tensor.to(self.device).float())  # (1, d)
+
         fwd_hook = self._target_layer.register_forward_hook(
             lambda m, inp, out: activations.update({"value": out.detach()})
         )
@@ -265,20 +281,15 @@ class GradCAM:
         )
 
         try:
-            query  = query_tensor.to(self.device).float().requires_grad_(True)
-            target = target_tensor.to(self.device).float()
+            query = query_tensor.to(self.device).float().requires_grad_(True)
 
-            self.embed_net.eval()
-
-            # Forward pass — activations hook fires here
+            # Query forward pass — the only pass the hooks observe.
             q_feat = self.embed_net(query)                       # (1, d)
-            with torch.no_grad():
-                t_feat = self.embed_net(target)                  # (1, d)
 
             # Cosine similarity as a scalar (not through nn.CosineSimilarity
             # so we can call .backward() directly)
             q_norm  = F.normalize(q_feat, dim=1)
-            t_norm  = F.normalize(t_feat.detach(), dim=1)
+            t_norm  = F.normalize(t_feat, dim=1)
             cos_sim = (q_norm * t_norm).sum()                    # scalar
 
             self.embed_net.zero_grad()
@@ -305,7 +316,8 @@ class GradCAM:
         H, W = query_tensor.shape[2], query_tensor.shape[3]
         cam_up = F.interpolate(cam, size=(H, W), mode="bilinear", align_corners=False)
 
-        return cam_up.squeeze().cpu().detach().numpy().astype(np.float32)
+        heatmap = cam_up.squeeze().cpu().detach().numpy().astype(np.float32)
+        return heatmap, float(cos_sim.item())
 
     def compute_from_paths(
         self,
@@ -323,19 +335,8 @@ class GradCAM:
             - heatmap array (H, W), float32, values in [0, 1].
             - cosine similarity score (float).
         """
-        q_tensor = _preprocess_image(query_path)
-        t_tensor = _preprocess_image(target_path)
-
-        # Compute cosine score separately (no grad) for the return value
-        with torch.no_grad():
-            q_emb = self.embed_net(q_tensor.to(self.device).float())
-            t_emb = self.embed_net(t_tensor.to(self.device).float())
-            cos_sim = float(
-                F.cosine_similarity(q_emb, t_emb, dim=1).item()
-            )
-
-        heatmap = self.compute(q_tensor, t_tensor)
-        return heatmap, cos_sim
+        return self._compute(_preprocess_image(query_path),
+                             _preprocess_image(target_path))
 
     # ------------------------------------------------------------------
     # Visualisation
