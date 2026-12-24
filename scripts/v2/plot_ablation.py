@@ -49,16 +49,34 @@ CHANNELS = ['vdw_attractive', 'vdw_repulsive', 'distance', 'elec_attractive', 'e
 LABELS = {'full': 'Full model', 'vdw_attractive': 'VdW attractive', 'vdw_repulsive': 'VdW repulsive',
           'distance': 'Hydrophobicity diff.', 'elec_attractive': 'Elec. attractive',
           'elec_repulsive': 'Elec. repulsive', 'hydrophobicity': 'Hydrophobicity mean'}
-# Same channel colours as explain_similarity_maps.py; the full model is neutral.
-COLORS = {'full': '#52514e', 'vdw_attractive': '#2a78d6', 'vdw_repulsive': '#eb6834',
-          'distance': '#1baf7a', 'elec_attractive': '#eda100', 'elec_repulsive': '#e87ba4',
-          'hydrophobicity': '#008300'}
+# Colour marks which physical family was removed, not which single channel:
+# eight separable hues do not exist (the eight-hue version failed both the
+# colour-vision and the normal-vision separation checks), and each bar is named
+# on the x axis, so the hue carries the family and the label the channel. The
+# two members of a family (attractive/repulsive, difference/mean) therefore
+# share a colour and sit under their own labels. The full model is neutral.
+#
+# The four family colours are a validated categorical palette: in OKLab
+# (Delta E x100, Machado-Oliveira-Fernandes 2009 at severity 1.0, all six
+# pairs) normal >= 24.0, protan >= 14.9, deutan >= 14.8, tritan >= 15.8, and
+# each clears 3.30:1 against white. They are the method colours of the
+# manuscript figures (assets/.../images/figstyle.py), which never appear in
+# this figure: the aligner references here are grey dashed lines. Don't
+# substitute a colour without rechecking those numbers.
+FAMILY_COLORS = {'vdw': '#2a78d6',    # blue
+                 'elec': '#c37f00',   # ochre
+                 'hydro': '#3b6209',  # dark green
+                 'group': '#92007e'}  # purple
+COLORS = {'full': '#52514e',
+          'vdw_attractive': FAMILY_COLORS['vdw'], 'vdw_repulsive': FAMILY_COLORS['vdw'],
+          'elec_attractive': FAMILY_COLORS['elec'], 'elec_repulsive': FAMILY_COLORS['elec'],
+          'distance': FAMILY_COLORS['hydro'], 'hydrophobicity': FAMILY_COLORS['hydro']}
 # Group ablations (several channels blanked at once, --drop_channels a,b,...).
 # Keys list the channels in CHANNELS order, as ablation_train.sh passes them.
 GROUPS = {
     'vdw_attractive,vdw_repulsive,elec_attractive,elec_repulsive':
-        ('All 4 energies (hydrophobicity only)', '#7a5195'),
-    'distance,hydrophobicity': ('Both hydrophobicity (energies only)', '#9c6b30'),
+        ('All 4 energies (hydrophobicity only)', FAMILY_COLORS['group']),
+    'distance,hydrophobicity': ('Both hydrophobicity (energies only)', FAMILY_COLORS['group']),
 }
 for _k, (_label, _color) in GROUPS.items():
     LABELS[_k], COLORS[_k] = _label, _color

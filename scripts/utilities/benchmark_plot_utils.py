@@ -1,11 +1,19 @@
 """
-Shared aggregation + plotting helpers for the multi-method benchmark results
-CSV produced by benchmark_retrieval.py (columns: method, target_length,
-actual_length, scope_id, ok, total_seconds), used by both benchmark_retrieval.py
-itself (to plot right after a run) and plot_benchmark_time.py (to replot from
-a saved CSV without re-running anything).
+Aggregation + plotting for the multi-method benchmark results CSV produced by
+benchmark_retrieval.py (columns: method, target_length, actual_length,
+scope_id, ok, total_seconds). Imported by benchmark_retrieval.py to plot right
+after a run, and runnable on its own to replot a saved CSV without re-running
+any benchmark:
+
+    python benchmark_plot_utils.py results.csv
+    python benchmark_plot_utils.py results.csv --out_plot runtime.png \\
+        --title 'Runtime vs. protein length' --linear
+
+Run from anywhere; --out_plot defaults to the CSV's name with a .png suffix.
 """
+import argparse
 import csv
+import os
 
 import matplotlib
 matplotlib.use('agg')
@@ -17,13 +25,16 @@ import numpy as np
 # method names (e.g. a new baseline) fall back to gray rather than reusing
 # another method's color.
 METHOD_COLORS = {
-    'Proteogram': '#2a78d6',
-    'Foldseek':   '#eb6834',
-    'US-align':   '#1baf7a',
-    'GTalign':    '#eda100',
+    'Proteogram': '#2a78d6',   # blue
+    'GTalign': '#c37f00',      # ochre
+    'US-align': '#3b6209',      # dark green
+    'Foldseek': '#92007e'      # purple
 }
+# Display labels; the data key 'USalign' is written 'US-align' in the paper.
+METHOD_NAMES = {'Proteogram': 'Proteogram', 'GTalign': 'GTalign',
+                'USalign': 'US-align', 'Foldseek': 'Foldseek'}
 GRAY_INK = '#52514e'
-GRID = '#e1e0d9'
+GRID = '#e4e3df'
 
 
 def load_results(csv_path):
@@ -55,7 +66,12 @@ def plot_methods(by_method, out_path, title='Runtime Scaling with Protein Length
 
     fig, ax = plt.subplots(1, 1, figsize=(9, 6.5))
 
-    for method, by_target in by_method.items():
+    # Fixed order, Proteogram first, so the legend and colors match the
+    # manuscript figures whichever methods a run happens to contain.
+    ordered = ([m for m in METHOD_COLORS if m in by_method]
+               + sorted(m for m in by_method if m not in METHOD_COLORS))
+    for method in ordered:
+        by_target = by_method[method]
         targets_sorted = sorted(by_target)
         lengths = [np.mean([L for L, _ in by_target[t]]) for t in targets_sorted]
         means = [np.mean([s for _, s in by_target[t]]) for t in targets_sorted]
@@ -64,7 +80,7 @@ def plot_methods(by_method, out_path, title='Runtime Scaling with Protein Length
         ax.errorbar(lengths, means, yerr=stds, color=color, linewidth=2, marker='o',
                     markersize=7, markerfacecolor=color, markeredgecolor='white',
                     markeredgewidth=1, capsize=4, elinewidth=1.5, ecolor=color,
-                    label=method, zorder=3)
+                    label=METHOD_NAMES.get(method, method), zorder=3)
 
     if log_scale:
         ax.set_yscale('log')
@@ -89,3 +105,43 @@ def plot_methods(by_method, out_path, title='Runtime Scaling with Protein Length
 
     plt.tight_layout()
     plt.savefig(out_path, dpi=150, bbox_extra_artists=extra_artists, bbox_inches='tight')
+    plt.close(fig)
+
+
+def summarize(by_method):
+    """One line per method: buckets, runs and the total wall-clock time."""
+    for method in ([m for m in METHOD_COLORS if m in by_method]
+                   + sorted(m for m in by_method if m not in METHOD_COLORS)):
+        runs = [s for rows in by_method[method].values() for _, s in rows]
+        print(f'  {METHOD_NAMES.get(method, method):<12} '
+              f'{len(by_method[method]):>3} size buckets, {len(runs):>4} runs, '
+              f'{sum(runs):>9.1f} s total, {np.mean(runs):>7.2f} s per run')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('results_csv', help='benchmark_retrieval.py results CSV')
+    p.add_argument('--out_plot', help='output image (default: the CSV with a .png suffix)')
+    p.add_argument('--title', default='Runtime Scaling with Protein Length')
+    p.add_argument('--linear', action='store_true',
+                   help='linear y axis (default: log, since the methods differ '
+                        'by orders of magnitude)')
+    args = p.parse_args()
+
+    if not os.path.exists(args.results_csv):
+        raise SystemExit(f'Missing {args.results_csv}')
+    out_plot = args.out_plot or os.path.splitext(args.results_csv)[0] + '.png'
+
+    by_method = load_results(args.results_csv)
+    if not by_method:
+        raise SystemExit(f'No successful runs in {args.results_csv} '
+                         "(every row's ok column is False).")
+    print(f'{args.results_csv}: {len(by_method)} method(s)')
+    summarize(by_method)
+    plot_methods(by_method, out_plot, title=args.title, log_scale=not args.linear)
+    print(f'Wrote {out_plot}')
+
+
+if __name__ == '__main__':
+    main()
