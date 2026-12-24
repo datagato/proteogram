@@ -47,6 +47,29 @@ def find_proteogram_images(directory, recursive=False):
         and os.path.isfile(path)
     )
 
+def index_proteogram_images(directory):
+    """Map lower-cased proteogram ID (filename stem) to its image path.
+
+    Built once so callers resolving many IDs do not rescan the directory per
+    lookup. Accepts the same formats as find_proteogram_images; if an ID
+    exists in more than one, the format listed first in
+    PROTEOGRAM_IMAGE_EXTENSIONS (png, lossless) wins.
+
+    Args:
+        directory: Directory to search (not recursive).
+
+    Returns:
+        Dict {stem.lower(): path}.
+    """
+    rank = {ext: i for i, ext in enumerate(PROTEOGRAM_IMAGE_EXTENSIONS)}
+    index, best = {}, {}
+    for path in find_proteogram_images(directory):
+        stem, ext = os.path.splitext(os.path.basename(path))
+        key, r = stem.lower(), rank[ext.lower()]
+        if r < best.get(key, len(rank)):
+            index[key], best[key] = path, r
+    return index
+
 def get_3letter_res_name(res_code):
     lookup = dict(RESIDUE_LIST)
     return lookup.get(res_code, UNKNOWN_RESIDUE[1])

@@ -73,6 +73,7 @@ from tqdm import tqdm
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
+from proteogram.common import index_proteogram_images
 from proteogram.v2 import Img2Vec
 from proteogram.v2.gradcam import GradCAM, configure_preprocessing_from_meta
 from proteogram.v2.masking import (
@@ -87,7 +88,9 @@ from proteogram.v2.shapley import residue_shapley
 
 # Pair selection helpers are shared with the energy-channel explainer.
 from explain_energy_channels import (
+    CONFIG_DEFAULTS,
     auto_select_pairs,
+    fill_from_config,
     find_proteogram,
     load_pairs_from_file,
 )
@@ -167,8 +170,14 @@ def main():
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument('--model_file', '-m', required=True)
-    parser.add_argument('--proteograms_dir', '-p', required=True)
+    parser.add_argument('--config', default='config.yml',
+                        help='Config file supplying defaults for --model_file, '
+                             '--proteograms_dir and --usalign_results.')
+    parser.add_argument('--model_file', '-m', default=None,
+                        help='Default: model_file in --config.')
+    parser.add_argument('--proteograms_dir', '-p', default=None,
+                        help='Proteogram images (.png or .jpg). '
+                             'Default: proteograms_for_sim_dir in --config.')
     parser.add_argument('--output_dir', '-o', default='faithfulness')
     parser.add_argument('--pairs_file', default=None,
                         help='TSV (no header): query_id, target_id.')
@@ -194,11 +203,18 @@ def main():
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--device', default=None)
     args = parser.parse_args()
+    fill_from_config(args, parser, CONFIG_DEFAULTS)
+    for required in ('model_file', 'proteograms_dir'):
+        if not getattr(args, required):
+            parser.error(f'--{required} is required (or set it in {args.config})')
 
     os.makedirs(args.output_dir, exist_ok=True)
     device = args.device or ('cuda' if torch.cuda.is_available() else 'cpu')
     print(f'Device: {device}')
 
+    proteograms = index_proteogram_images(args.proteograms_dir)
+    if not proteograms:
+        parser.error(f'no .png/.jpg proteograms found in {args.proteograms_dir}')
     if args.pairs_file:
         pairs_by_category = {'specified': load_pairs_from_file(args.pairs_file)}
     elif args.auto:
@@ -206,7 +222,7 @@ def main():
             parser.error('--auto requires --usalign_results and --annotations_tsv')
         pairs_by_category = auto_select_pairs(
             args.usalign_results, args.annotations_tsv, top_k=args.top_k_auto,
-            proteograms_dir=args.proteograms_dir)
+            proteograms=proteograms)
     else:
         parser.error('Specify either --pairs_file or --auto')
 
@@ -222,8 +238,8 @@ def main():
         print(f'\n--- Category: {category} ({len(pairs)} pairs) ---')
         for query_id, target_id in tqdm(pairs, leave=False):
             try:
-                q_path = find_proteogram(query_id, args.proteograms_dir)
-                t_path = find_proteogram(target_id, args.proteograms_dir)
+                q_path = find_proteogram(query_id, proteograms)
+                t_path = find_proteogram(target_id, proteograms)
             except FileNotFoundError as exc:
                 print(f'  SKIP: {exc}')
                 continue

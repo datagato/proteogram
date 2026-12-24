@@ -15,8 +15,8 @@ Single pair
     Explain one specific query→target pair.
 
     python explain_similarity.py \\
-        --query /path/to/d3kfda_.jpg \\
-        --target /path/to/d1yl4r1.jpg \\
+        --query /path/to/d3kfda_.png \\
+        --target /path/to/d1yl4r1.png \\
         --output_dir gradcam_results/
 
 Batch (top-K hits per query)
@@ -54,7 +54,11 @@ from proteogram.v2.gradcam import (
     configure_preprocessing_from_meta,
     load_model_input_array,
 )
-from proteogram.common import read_yaml
+from proteogram.common import (
+    PROTEOGRAM_IMAGE_EXTENSIONS,
+    index_proteogram_images,
+    read_yaml,
+)
 
 import numpy as np
 from PIL import Image
@@ -142,11 +146,11 @@ def main() -> None:
     single = parser.add_argument_group('Single-pair mode')
     single.add_argument(
         '--query', '-q', type=str, default=None,
-        help='Path to the query proteogram JPG.',
+        help='Path to the query proteogram image (.png or .jpg).',
     )
     single.add_argument(
         '--target', '-t', type=str, default=None,
-        help='Path to the target proteogram JPG.',
+        help='Path to the target proteogram image (.png or .jpg).',
     )
     single.add_argument(
         '--query_seq', type=str, default=None,
@@ -255,20 +259,28 @@ def main() -> None:
     else:
         print(f'Explaining all {len(queries):,} queries (top-{args.top_k} hits each).')
 
+    # Result/embedding keys may be bare IDs or carry a different extension
+    # than the files on disk (jpg-era embeddings next to png proteograms), so
+    # resolve by ID stem against one index of the corpus directory.
+    corpus_index = index_proteogram_images(corpus_dir)
+
+    def _resolve(key: str) -> str:
+        name = os.path.basename(key)
+        stem, ext = os.path.splitext(name)
+        if ext.lower() not in PROTEOGRAM_IMAGE_EXTENSIONS:
+            stem = name
+        return corpus_index.get(stem.lower(), os.path.join(corpus_dir, key))
+
     done = 0
     for q_key in queries:
-        q_path = os.path.join(corpus_dir, q_key)
-        if not q_path.endswith('.jpg'):
-            q_path += '.jpg'
+        q_path = _resolve(q_key)
 
         hits = img_sim.sim_dict.get(q_key, [])
         # Skip self-hit (score ≈ 1.0 at rank 0)
         non_self_hits = [(k, s) for k, s in hits if k != q_key]
 
         for target_key, _ in non_self_hits[:args.top_k]:
-            t_path = os.path.join(corpus_dir, target_key)
-            if not t_path.endswith('.jpg'):
-                t_path += '.jpg'
+            t_path = _resolve(target_key)
 
             _explain_pair(
                 gcam=gcam,

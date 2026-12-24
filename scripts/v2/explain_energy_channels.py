@@ -23,7 +23,9 @@ Each output figure has 5 panels:
 Modes
 -----
     --pairs_file: TSV with columns query_id, target_id (one pair per row).
-                  IDs match proteogram filename stems (no .jpg extension).
+                  IDs match proteogram filename stems (no .png/.jpg
+                  extension).  Any proteogram directory works, not only the
+                  eval set.
 
     --auto:       Automatically select pairs from the similarity search
                   results TSV (high-similarity same-fold vs. cross-fold pairs).
@@ -31,9 +33,18 @@ Modes
 
     --top_k_auto: Number of auto-selected pairs per category (default: 5).
 
+    --model_file, --proteograms_dir and --usalign_results default to
+    ``model_file``, ``proteograms_for_sim_dir`` and ``usalign_results`` in
+    config.yml (``--config``), like explain_similarity.py; flags override.
+
 Usage
 -----
-    # Explain specific pairs:
+    # Explain specific pairs with the model / proteograms from config.yml:
+    python explain_energy_channels.py \\
+        --pairs_file pairs_to_explain.tsv \\
+        --output_dir /data/energy_explanations
+
+    # ... or override them:
     python explain_energy_channels.py \\
         --model_file /data/ranking_resnet18.pt \\
         --proteograms_dir /data/proteograms_v2/eval \\
@@ -63,10 +74,19 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
+from proteogram.common import index_proteogram_images, read_yaml
 from proteogram.v2.image_similarity import Img2Vec
 from proteogram.v2.gradcam import CHANNEL_NAMES, configure_preprocessing_from_meta
 from proteogram.v2.masking import embed_array, load_padded_array
 from proteogram.v2.shapley import channel_shapley
+
+
+#: CLI arg → config.yml key used when the arg is not given.
+CONFIG_DEFAULTS = {
+    'model_file': 'model_file',
+    'proteograms_dir': 'proteograms_for_sim_dir',
+    'usalign_results': 'usalign_results',
+}
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +104,7 @@ def auto_select_pairs(
     usalign_tsv: str,
     annot_tsv: str,
     top_k: int = 5,
-    proteograms_dir: Optional[str] = None,
+    proteograms: Optional[dict] = None,
 ) -> dict:
     """Auto-select interesting protein pairs from USalign results.
 
@@ -93,16 +113,14 @@ def auto_select_pairs(
         'diff_fold_low_sim':   different fold, low TM-score (true negatives)
         'same_fold_low_sim':   same fold but low TM-score (hard negatives — interesting!)
 
-    If ``proteograms_dir`` is given, pairs whose query or target has no
-    proteogram there are dropped *before* the top-k cut.  Without this a single
+    If ``proteograms`` (from ``proteogram.common.index_proteogram_images``)
+    is given,
+    pairs whose query or target has no proteogram there are dropped *before*
+    the top-k cut.  Without this a single
     missing structure that sorts to the extreme of a category (e.g. a tiny
     fragment with very low TM-score against everything) can fill all k slots
     and every selected pair is then skipped.
     """
-    available = None
-    if proteograms_dir is not None:
-        available = {os.path.splitext(f)[0].lower()
-                     for f in os.listdir(proteograms_dir) if f.endswith('.jpg')}
 
     # Load USalign TM-scores
     us = pd.read_csv(usalign_tsv, sep='\t')
@@ -123,8 +141,8 @@ def auto_select_pairs(
         fold2 = fold_lookup.get(id2, '')
         if not fold1 or not fold2:
             continue
-        if available is not None and (id1.lower() not in available
-                                      or id2.lower() not in available):
+        if proteograms is not None and (id1.lower() not in proteograms
+                                        or id2.lower() not in proteograms):
             continue
         same = fold1 == fold2
         if same and tm >= 0.7:
@@ -146,14 +164,39 @@ def auto_select_pairs(
     return selected
 
 
-def find_proteogram(pid: str, proteograms_dir: str) -> str:
-    """Find the JPG file for a protein ID (case-insensitive stem match)."""
-    for f in os.listdir(proteograms_dir):
-        if os.path.splitext(f)[0].lower() == pid.lower() and f.endswith('.jpg'):
-            return os.path.join(proteograms_dir, f)
-    raise FileNotFoundError(
-        f"Proteogram for '{pid}' not found in {proteograms_dir}"
-    )
+def find_proteogram(pid: str, proteograms: dict) -> str:
+    """Path of the proteogram for a protein ID (case-insensitive stem match).
+
+    Args:
+        pid:         Protein ID, i.e. the filename stem.
+        proteograms: Index from ``proteogram.common.index_proteogram_images``.
+    """
+    try:
+        return proteograms[str(pid).lower()]
+    except KeyError:
+        raise FileNotFoundError(f"Proteogram for '{pid}' not found") from None
+
+
+def fill_from_config(args, parser, keys: dict) -> None:
+    """Default unset CLI args from config.yml, as explain_similarity.py does.
+
+    Args:
+        args:   Parsed arguments; must have ``config``.
+        parser: The parser (for error reporting).
+        keys:   ``{arg_name: config_key}``.  An arg already given on the
+                command line is left alone.
+    """
+    missing = [a for a in keys if getattr(args, a) is None]
+    if not missing:
+        return
+    if not os.path.exists(args.config):
+        parser.error(f"--{missing[0]} not given and config file "
+                     f"'{args.config}' not found")
+    config = read_yaml(args.config) or {}
+    for arg in missing:
+        value = config.get(keys[arg])
+        if value:
+            setattr(args, arg, value)
 
 
 # ---------------------------------------------------------------------------
@@ -218,10 +261,15 @@ def main():
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument('--model_file', '-m', required=True,
-                        help="Path to trained proteogram model (.pt).")
-    parser.add_argument('--proteograms_dir', '-p', required=True,
-                        help="Directory of proteogram JPGs.")
+    parser.add_argument('--config', default='config.yml',
+                        help="Config file supplying defaults for --model_file, "
+                             "--proteograms_dir and --usalign_results.")
+    parser.add_argument('--model_file', '-m', default=None,
+                        help="Path to trained proteogram model (.pt). "
+                             "Default: model_file in --config.")
+    parser.add_argument('--proteograms_dir', '-p', default=None,
+                        help="Directory of proteogram images (.png or .jpg). "
+                             "Default: proteograms_for_sim_dir in --config.")
     parser.add_argument('--output_dir', '-o', default='energy_explanations',
                         help="Output directory for figures and stats.")
     parser.add_argument('--pairs_file', default=None,
@@ -230,7 +278,8 @@ def main():
                         help="Auto-select pairs from USalign results (requires "
                              "--usalign_results and --annotations_tsv).")
     parser.add_argument('--usalign_results', default=None,
-                        help="USalign TSV for auto-pair selection.")
+                        help="USalign TSV for auto-pair selection. "
+                             "Default: usalign_results in --config.")
     parser.add_argument('--annotations_tsv', default=None,
                         help="Proteogram annotations TSV for fold lookup.")
     parser.add_argument('--top_k_auto', type=int, default=5,
@@ -246,11 +295,20 @@ def main():
                              "gradient-based E/D ratio, so this is normally "
                              "worth the cost.")
     args = parser.parse_args()
+    fill_from_config(args, parser, CONFIG_DEFAULTS)
+    for required in ('model_file', 'proteograms_dir'):
+        if not getattr(args, required):
+            parser.error(f"--{required} is required (or set it in {args.config})")
 
     os.makedirs(args.output_dir, exist_ok=True)
     import torch
     device = args.device or ('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Device: {device}")
+
+    proteograms = index_proteogram_images(args.proteograms_dir)
+    if not proteograms:
+        parser.error(f"no .png/.jpg proteograms found in {args.proteograms_dir}")
+    print(f"Found {len(proteograms):,} proteograms in {args.proteograms_dir}")
 
     # Collect pairs
     pairs_by_category = {}
@@ -263,7 +321,7 @@ def main():
             args.usalign_results,
             args.annotations_tsv,
             top_k=args.top_k_auto,
-            proteograms_dir=args.proteograms_dir,
+            proteograms=proteograms,
         )
     else:
         parser.error("Specify either --pairs_file or --auto")
@@ -288,8 +346,8 @@ def main():
 
         for query_id, target_id in pairs:
             try:
-                query_path  = find_proteogram(query_id,  args.proteograms_dir)
-                target_path = find_proteogram(target_id, args.proteograms_dir)
+                query_path  = find_proteogram(query_id,  proteograms)
+                target_path = find_proteogram(target_id, proteograms)
             except FileNotFoundError as e:
                 print(f"  SKIP: {e}")
                 continue
@@ -337,15 +395,18 @@ def main():
         # Summary: mean attribution per channel per category
         print("\nChannel attribution summary by category:")
         print("-" * 70)
-        cat_order = ['diff_fold_low_sim', 'same_fold_low_sim', 'same_fold_high_sim']
+        # Auto categories in a fixed, readable order; any other category
+        # (e.g. 'specified' from --pairs_file) after them.
+        auto_order = ['diff_fold_low_sim', 'same_fold_low_sim', 'same_fold_high_sim']
+        present = list(dict.fromkeys(stats_df['category']))
+        cat_order = ([c for c in auto_order if c in present]
+                     + [c for c in present if c not in auto_order])
         for cat in cat_order:
-            if cat not in stats_df['category'].values:
-                continue
             grp = stats_df[stats_df['category'] == cat]
             ratio = grp['energy_distance_ratio'].mean()
             print(f"  {cat}:")
             for k, name in enumerate(CHANNEL_NAMES):
-                print(f"    {name + ':':<28}{grp[f'ch{k}_mean'].mean():.3e}")
+                print(f"    {name + ':':<30}{grp[f'ch{k}_mean'].mean():.3e}")
             print(f"    Energy/Distance ratio:      {ratio:.3f}  (gradient-based heuristic)")
             print(f"    Dominant channel:           {grp['dominant_channel'].mode().iloc[0]}")
             if 'energy_share' in grp.columns:

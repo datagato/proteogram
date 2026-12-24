@@ -507,8 +507,8 @@ class GradCAM:
         """Convenience wrapper: load images from disk, compute heatmap.
 
         Args:
-            query_path:  Path to query proteogram JPG.
-            target_path: Path to target proteogram JPG.
+            query_path:  Path to query proteogram image.
+            target_path: Path to target proteogram image.
 
         Returns:
             Tuple of:
@@ -717,8 +717,8 @@ class GradCAM:
         """Convenience wrapper: load from disk, compute decomposed attributions.
 
         Args:
-            query_path:  Path to query proteogram JPG.
-            target_path: Path to target proteogram JPG.
+            query_path:  Path to query proteogram image.
+            target_path: Path to target proteogram image.
 
         Returns:
             Tuple of ``(attr_display, attr_raw, cos_sim)`` — see

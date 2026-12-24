@@ -786,8 +786,8 @@ class Img2Vec:
         Delegates to :class:`~proteogram.v2.gradcam.GradCAM`.
 
         Args:
-            query_image_path:  Path to the query proteogram JPG.
-            target_image_path: Path to the target proteogram JPG.
+            query_image_path:  Path to the query proteogram image.
+            target_image_path: Path to the target proteogram image.
             output_dir:        Directory to save the PNG figure and optional
                                ``.npy`` heatmap.
             query_sequence:    Optional 1-letter amino acid sequence of the
@@ -850,8 +850,8 @@ class Img2Vec:
             Channel 2 (B): Cα distance    / hydrophobicity Δ
 
         Args:
-            query_image_path:  Path to the query proteogram JPG.
-            target_image_path: Path to the target proteogram JPG.
+            query_image_path:  Path to the query proteogram image.
+            target_image_path: Path to the target proteogram image.
             output_dir:        Directory to save the PNG figure and optional
                                ``.npy`` arrays.
             query_sequence:    Optional 1-letter amino acid sequence of the

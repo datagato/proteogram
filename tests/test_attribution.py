@@ -372,3 +372,35 @@ def test_ordered_regions_cover_protein_only(grid):
     by_px = ordered_regions(attr, 'pixel', rng, grid)
     assert attr.ravel()[by_px[0]] == attr[grid.region].max()
     assert len(by_px) == N_RES * N_RES
+
+
+# ---------------------------------------------------------------------------
+# Explain scripts: proteogram lookup and config defaults
+# ---------------------------------------------------------------------------
+
+def test_find_proteogram_png_and_jpg(tmp_path):
+    from explain_energy_channels import find_proteogram
+    from proteogram.common import index_proteogram_images
+    for name in ('d1abca_.png', 'D2BCDA_.jpg', 'd3cdea_.jpg', 'd3cdea_.png'):
+        (tmp_path / name).write_bytes(b'')
+    idx = index_proteogram_images(str(tmp_path))
+    assert find_proteogram('d1abca_', idx).endswith('d1abca_.png')
+    assert find_proteogram('d2bcda_', idx).endswith('D2BCDA_.jpg')
+    assert find_proteogram('d3cdea_', idx).endswith('d3cdea_.png')   # png wins
+    with pytest.raises(FileNotFoundError):
+        find_proteogram('missing', idx)
+
+
+def test_fill_from_config_cli_overrides(tmp_path):
+    import argparse
+    from explain_energy_channels import CONFIG_DEFAULTS, fill_from_config
+    cfg = tmp_path / 'config.yml'
+    cfg.write_text("model_file: from_config.pt\n"
+                   "proteograms_for_sim_dir: /cfg/proteograms\n")
+    parser = argparse.ArgumentParser()
+    args = argparse.Namespace(config=str(cfg), model_file='cli.pt',
+                              proteograms_dir=None, usalign_results=None)
+    fill_from_config(args, parser, CONFIG_DEFAULTS)
+    assert args.model_file == 'cli.pt'
+    assert args.proteograms_dir == '/cfg/proteograms'
+    assert args.usalign_results is None
