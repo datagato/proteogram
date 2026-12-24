@@ -24,13 +24,15 @@ Traditional tools compare protein shapes by literally trying to superimpose one 
 
 A proteogram is a square heatmap image. If a protein has N amino acids, the image is N×N pixels. Each pixel at position (row i, column j) encodes the **interaction between amino acid i and amino acid j** — how strongly they attract, repel, or are spaced apart.
 
-The image has 3 colour channels (like any RGB photo), each encoding a different type of physical interaction:
+The image has 3 colour channels (like any RGB photo). Each channel holds one quantity in the upper triangle and a different one in the lower triangle, which is rotated by 180° (so lower-triangle pixel (i, j) is the interaction of residues N−1−i and N−1−j):
 
-| Channel | Colour | What it measures |
-|---------|--------|-----------------|
-| Channel 0 | Red (R) | Van der Waals (VdW) energy — the short-range "stickiness" between atoms when they are very close |
-| Channel 1 | Green (G) | Electrostatic energy — attraction/repulsion between electrically charged amino acids |
-| Channel 2 | Blue (B) | Geometric distance between amino acids / hydrophobicity similarity |
+| Channel | Colour | Upper triangle | Lower triangle (rotated 180°) |
+|---------|--------|----------------|-------------------------------|
+| Channel 0 | Red (R) — **attractive** | Van der Waals (VdW) attractive energy | Electrostatic attractive energy |
+| Channel 1 | Green (G) — **repulsive** | VdW repulsive energy | Electrostatic repulsive energy |
+| Channel 2 | Blue (B) — **distance / hydrophobicity** | Cα distance | Hydrophobicity difference |
+
+So a channel is *attractive*, *repulsive* or *distance/hydrophobicity*; "VdW" and "electrostatic" each describe only one triangle.
 
 **Van der Waals forces** are what holds the hydrophobic core of a protein together — the oil-like interior that squeezes away from water. **Electrostatic forces** govern interactions between charged residues on the protein surface. **Geometric distance** is the raw spatial separation between amino acid pairs.
 
@@ -68,8 +70,8 @@ The tool produces a **5-panel figure** per protein pair:
 
 1. Original query proteogram (the input image)
 2. Combined Grad-CAM heatmap (WHERE — existing capability)
-3. VdW attribution map (Red channel — new)
-4. Electrostatic attribution map (Green channel — new)
+3. Attractive-energy attribution map (Red channel: VdW upper / electrostatic lower — new)
+4. Repulsive-energy attribution map (Green channel: VdW upper / electrostatic lower — new)
 5. Distance/hydrophobicity attribution map (Blue channel — new)
 
 ### The key derived metric: Energy/Distance ratio
@@ -77,10 +79,10 @@ The tool produces a **5-panel figure** per protein pair:
 From the three channel attributions, we compute:
 
 ```
-Energy/Distance ratio = (mean VdW attribution + mean Electrostatic attribution) / mean Distance attribution
+Energy/Distance ratio = (mean attractive (R) attribution + mean repulsive (G) attribution) / mean distance/hydrophobicity (B) attribution
 ```
 
-This ratio measures how much the model relies on **physical energy terms** (VdW + electrostatic) relative to **pure geometry** (distance) when assessing similarity.
+This ratio measures how much the model relies on **physical energy terms** (VdW + electrostatic) relative to **geometry and chemistry** (Cα distance in the upper triangle, hydrophobicity in the lower) when assessing similarity.
 
 > **Correction — the no-preference baseline is 2.0, not 1.0.** An earlier
 > version of this document stated that "a ratio of 1.0 means equal reliance."

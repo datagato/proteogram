@@ -139,6 +139,23 @@ def _pad_to_size(img: Image.Image, target: int = 200, fill: int = 128) -> np.nda
     return arr[:target, :target, :]
 
 
+#: What each input channel holds.  Every channel carries two different
+#: quantities: one in the upper triangle and another in the 180°-rotated
+#: lower triangle (see ``ProteogramV2.calculate_proteogram``), so a channel is
+#: named by what the two share — never by one triangle's force alone.
+CHANNEL_NAMES = (
+    "Attractive (R)",
+    "Repulsive (G)",
+    "Distance/Hydrophobicity (B)",
+)
+#: Per-triangle contents, for figure captions: (upper, lower).
+CHANNEL_TRIANGLES = (
+    ("VdW attractive", "electrostatic attractive"),
+    ("VdW repulsive", "electrostatic repulsive"),
+    ("Cα distance", "hydrophobicity Δ"),
+)
+
+
 #: Grid size and pad-vs-resize mode the attribution tools feed the model.
 #: Must match how the model was trained, or attributions explain inputs the
 #: model never saw.  Defaults reproduce the legacy pad-to-200 behaviour; call
@@ -317,7 +334,7 @@ def _readonly(a: np.ndarray) -> np.ndarray:
     return a
 
 
-def _label_residue_axes(axes, sequence: str, max_ticks: int = 20) -> None:
+def _label_residue_axes(axes, sequence: str, max_ticks: int = 10) -> None:
     """Put residue-index / amino-acid tick labels on image axes.
 
     Ticks sit on each residue's pixel line under the active pad/resize
@@ -601,14 +618,10 @@ class GradCAM:
     # Energy decomposition
     # ------------------------------------------------------------------
 
-    # Channel semantics for proteogram v2 images (upper/lower triangle):
-    #   Ch 0 (R): VdW attractive  / electrostatic attractive
-    #   Ch 1 (G): VdW repulsive   / electrostatic repulsive
-    #   Ch 2 (B): Cα distance     / hydrophobicity Δ
+    # Figure titles: channel name plus what it holds in each triangle.
     CHANNEL_LABELS = [
-        "VdW (R channel)",
-        "Electrostatic (G channel)",
-        "Distance/Hydrophobicity (B channel)",
+        f"{name}\nupper: {up} · lower: {low}"
+        for name, (up, low) in zip(CHANNEL_NAMES, CHANNEL_TRIANGLES)
     ]
     CHANNEL_CMAPS = ["Reds", "Greens", "Blues"]
 
@@ -729,8 +742,10 @@ class GradCAM:
     ) -> str:
         """Save a 5-panel energy-decomposed Grad-CAM figure.
 
-        Panels: original proteogram | combined Grad-CAM | VdW attribution |
-                electrostatic attribution | distance/hydrophobicity attribution.
+        Panels: original proteogram | combined Grad-CAM | attractive (R) |
+                repulsive (G) | distance/hydrophobicity (B) attribution.
+                Each channel holds VdW / distance terms in the upper triangle
+                and electrostatic / hydrophobicity terms in the lower one.
 
         Args:
             attributions:    Float32 array ``(3, H, W)`` from ``compute_decomposed()``.

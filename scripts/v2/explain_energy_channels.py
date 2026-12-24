@@ -1,21 +1,24 @@
 """Energy-decomposed Grad-CAM attribution for proteogram similarity.
 
 This script generates per-channel attribution maps that answer: "at each
-residue pair (i, j), which physical force (VdW / electrostatic / distance)
-most influenced the similarity score?"
+residue pair (i, j), which input channel most influenced the similarity
+score?"
 
-Proteogram v2 channel semantics
---------------------------------
+Proteogram v2 channel semantics (upper triangle / rotated lower triangle)
+--------------------------------------------------------------------------
     Channel 0 (R): VdW attractive  / electrostatic attractive
     Channel 1 (G): VdW repulsive   / electrostatic repulsive
     Channel 2 (B): Cα distance     / hydrophobicity Δ
 
+A channel is therefore *attractive*, *repulsive* or *distance/hydrophobicity*
+— not "VdW" or "electrostatic", which each live in only one triangle.
+
 Each output figure has 5 panels:
     1. Original query proteogram
     2. Combined Grad-CAM (WHERE similarity comes from)
-    3. VdW attribution     (R channel)
-    4. Electrostatic attr. (G channel)
-    5. Distance/hydrophob. (B channel)
+    3. Attractive attribution  (R channel)
+    4. Repulsive attribution   (G channel)
+    5. Distance/hydrophob.     (B channel)
 
 Modes
 -----
@@ -61,7 +64,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 from proteogram.v2.image_similarity import Img2Vec
-from proteogram.v2.gradcam import configure_preprocessing_from_meta
+from proteogram.v2.gradcam import CHANNEL_NAMES, configure_preprocessing_from_meta
 from proteogram.v2.masking import embed_array, load_padded_array
 from proteogram.v2.shapley import channel_shapley
 
@@ -160,7 +163,11 @@ def find_proteogram(pid: str, proteograms_dir: str) -> str:
 def channel_dominance_stats(attributions: np.ndarray) -> dict:
     """Compute per-channel mean attribution and dominance fraction.
 
-    Also computes the energy/distance ratio: (VdW + Electrostatic) / Distance.
+    Also computes the energy/distance ratio:
+    (attractive + repulsive) / distance-hydrophobicity, i.e. channels
+    (R + G) / B.  R and G hold VdW energies in the upper triangle and
+    electrostatic energies in the lower; B holds Cα distance (upper) and
+    hydrophobicity Δ (lower).
     This ratio rises with structural similarity and is the key paper metric:
     a model driven by physics should show higher energy-channel attribution for
     truly similar proteins and lower for dissimilar ones.
@@ -191,13 +198,12 @@ def channel_dominance_stats(attributions: np.ndarray) -> dict:
 
     means = [attributions[k].mean() for k in range(3)]
     dominant = int(np.argmax(means))
-    channel_names = ['VdW (R)', 'Electrostatic (G)', 'Distance/Hydrophob (B)']
     energy_ratio = (means[0] + means[1]) / (means[2] + 1e-9)
     return {
         'ch0_mean': float(means[0]),
         'ch1_mean': float(means[1]),
         'ch2_mean': float(means[2]),
-        'dominant_channel': channel_names[dominant],
+        'dominant_channel': CHANNEL_NAMES[dominant],
         'dominance_fraction': float(means[dominant] / (sum(means) + 1e-9)),
         'energy_distance_ratio': float(energy_ratio),
     }
@@ -338,9 +344,8 @@ def main():
             grp = stats_df[stats_df['category'] == cat]
             ratio = grp['energy_distance_ratio'].mean()
             print(f"  {cat}:")
-            print(f"    VdW (R):                    {grp['ch0_mean'].mean():.3e}")
-            print(f"    Electrostatic (G):          {grp['ch1_mean'].mean():.3e}")
-            print(f"    Distance/Hydro (B):         {grp['ch2_mean'].mean():.3e}")
+            for k, name in enumerate(CHANNEL_NAMES):
+                print(f"    {name + ':':<28}{grp[f'ch{k}_mean'].mean():.3e}")
             print(f"    Energy/Distance ratio:      {ratio:.3f}  (gradient-based heuristic)")
             print(f"    Dominant channel:           {grp['dominant_channel'].mode().iloc[0]}")
             if 'energy_share' in grp.columns:
