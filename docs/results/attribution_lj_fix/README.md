@@ -2,6 +2,20 @@
 
 Run date: 2026-11-08 · branch `pr2-attribution`
 
+> **Status — rerun needed for part of this report.** After this run, review
+> of #13 found that `GradCAM.compute` used the *target's* activations with the
+> query's gradients (issue 5 below), and issues 2–4 were fixed. What that
+> means for the numbers here:
+>
+> - **Still valid:** channel Shapley values (they mask whole channels and use
+>   no hooks) and the gradient Energy/Distance statistics. Read "VdW (R)" as
+>   *attractive*, "Electrostatic (G)" as *repulsive* and "Distance (B)" as
+>   *distance/hydrophobicity* (issue 2).
+> - **Need a rerun:** everything from `GradCAM.compute` — the Grad-CAM
+>   location statistics and the `gradcam` faithfulness arm (issue 5) — and
+>   all residue-granularity results — residue Shapley and the residue
+>   deletion/insertion curves (issue 3).
+
 **Background.** A proteogram is an image of one protein domain. Pixel (i, j)
 encodes the interaction between residues i and j: interaction energies,
 Cα distance and hydrophobicity. Similarity search embeds each proteogram with
@@ -25,7 +39,7 @@ do the attribution maps actually reflect what the model relies on?
 | **Grad-CAM location** | 82% of Grad-CAM mass and 55 of 57 peaks fall below the diagonal, the half holding electrostatics and hydrophobicity. Maps for different pairs correlate at 0.70, so one map says little about the specific pair. |
 | **Faithfulness** | The gradient maps are *sufficient* but not *necessary*. Restoring their top regions rebuilds similarity fast (insertion AUC 0.91 vs 0.72 random). Deleting them hurts less than deleting random regions (0.72 vs 0.66, lower is better). |
 | **Which method** | Channel Shapley for "which channel", Grad-CAM for "which region is enough", residue Shapley (with caution) for "which residues it depends on". See [Conclusion](#conclusion). |
-| **Code issues** | Channel G is labelled "electrostatic" but is the repulsive channel. Residue masking ignores the 180° rotation of the lower triangle. See [Issues found](#issues-found-in-the-branch). |
+| **Code issues** | Found here and in review, all since fixed: channel labels, the lower-triangle rotation in residue masking, and Grad-CAM using target activations. See [Issues found](#issues-found-in-the-branch) and the status note above. |
 
 ## Setup
 
@@ -225,16 +239,18 @@ yet explain *why* the model makes those errors.
    case for missed relatives (+0.04) and controls (−0.11).
 2. **Use Grad-CAM to make a figure, not to make a claim.** Its maps correlate
    at 0.70 across unrelated pairs, so describe it as "a region sufficient for
-   this score", not "the residues that cause the similarity".
+   this score", not "the residues that cause the similarity". (Measured
+   before the issue 5 fix, which mixed in target activations; recheck after
+   the rerun.)
 3. **Report channel Shapley, not the gradient energy/distance ratio.** The
    ratio stayed at 3.7 whether the pair was a true match or a random control.
-4. **Before trusting residue-level results, fix the lower-triangle rotation**
-   (issue 3 below) and raise `--shapley_permutations` until the method ranking
+4. **Before trusting residue-level results, rerun them with the lower-triangle
+   fix** (issue 3 below) and raise `--shapley_permutations` until the method ranking
    stops changing.
 
 ### Next steps
 
-- Fix the channel labels and the residue masking rotation (issues 2 and 3), then rerun.
+- Rerun the Grad-CAM and residue-level parts now that issues 2–5 are fixed (see the status note).
 - Use 30 or more pairs per group, ideally with TM-scores, so the group differences can be tested statistically.
 - Compare confident errors against correct matches at residue level, once
   issue 3 is fixed, to look for what drives cross-fold confusion.
@@ -249,19 +265,29 @@ yet explain *why* the model makes those errors.
    `masking.py`, `image_similarity.py` and the three scripts. Figures now show
    the image the model saw, so heatmaps line up with it. The earlier results
    in [`../attribution/`](../attribution/) were produced before this fix.
-2. **Channel labels are wrong for half the image. Not fixed.** Figures and
+2. **Channel labels are wrong for half the image. Fixed.** Figures and
    stats call R "VdW", G "Electrostatic" and B "Distance". That is only true
    for the upper triangle: R is attractive, G is repulsive, B is distance or
    hydrophobicity. "Dominant = Electrostatic (G)" really means "the repulsive
-   channel".
-3. **Residue masking ignores the 180° rotation. Not fixed.**
-   `masking.mask_residues` blanks row i and column i. In the lower triangle
+   channel". Channels are now named Attractive (R), Repulsive (G) and
+   Distance/Hydrophobicity (B) (`gradcam.CHANNEL_NAMES`), and decomposed
+   figures show what each holds in each triangle.
+3. **Residue masking ignores the 180° rotation. Fixed.**
+   `masking.mask_residues` blanked row i and column i. In the lower triangle
    that removes residue N−1−i, not residue i. So residue Shapley and the
-   residue faithfulness curves mix two residues per "player".
-4. **Empty summary with `--pairs_file`. Not fixed.**
-   `explain_energy_channels.py` prints its per-group summary only for `--auto`
-   group names, so it is blank for user-supplied pairs. The combined CSVs here
-   were written separately.
+   residue faithfulness curves mixed two residues per "player".
+   `masking.ResidueGrid` now maps each residue to the pixels it owns in both
+   triangles under pad, crop or resize preprocessing, and masking, residue
+   scores and residue Shapley use it.
+4. **Empty summary with `--pairs_file`. Fixed.**
+   `explain_energy_channels.py` printed its per-group summary only for
+   `--auto` group names, so it was blank for user-supplied pairs. The
+   combined CSVs here were written separately.
+5. **Grad-CAM used the target's activations. Fixed (found in review).**
+   `GradCAM.compute` registered its forward hook before embedding the
+   target, so the target pass overwrote the query's activations and maps
+   were query gradients × target activations, drawn over the query.
+   `compute_decomposed` (Grad × Input) was not affected.
 
 ## Caveats
 
@@ -270,6 +296,8 @@ yet explain *why* the model makes those errors.
   2026). Retrieval quality suggests this matters little.
 - Groups come from SCOPe labels and model cosine, not TM-score.
 - With resizing, one grid row is about N/200 residues, not exactly one residue.
+  `ResidueGrid` maps residues through the resize, but for N > 200 several
+  residues share a row, so residue-level results are only as fine as the grid.
 - Residue Shapley used 3 sampled orders per pair, which is noisy.
 
 ## Files
