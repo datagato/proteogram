@@ -1,5 +1,7 @@
 from .constants import RESIDUE_LIST, UNKNOWN_RESIDUE
 import glob
+import io
+import pickle
 import yaml
 import os
 
@@ -69,6 +71,43 @@ def index_proteogram_images(directory):
         if r < best.get(key, len(rank)):
             index[key], best[key] = path, r
     return index
+
+class _DeviceUnpickler(pickle.Unpickler):
+    """Unpickle torch tensors onto map_location.
+
+    Corpus embeddings are written with plain pickle.dump, so each tensor's
+    storage is serialised via torch.storage._load_from_bytes, which restores
+    it on the device it was saved from. Embeddings made on a GPU therefore
+    fail to load on a machine without CUDA. Routing that call through
+    torch.load with map_location fixes the device.
+    """
+
+    def __init__(self, file, map_location):
+        super().__init__(file)
+        self._map_location = map_location
+
+    def find_class(self, module, name):
+        if module == 'torch.storage' and name == '_load_from_bytes':
+            import torch
+            return lambda b: torch.load(io.BytesIO(b),
+                                        map_location=self._map_location,
+                                        weights_only=False)
+        return super().find_class(module, name)
+
+
+def load_embeddings(path, map_location='cpu'):
+    """Load a pickled corpus-embeddings dict onto map_location.
+
+    Works for embeddings saved on any device (e.g. made on a GPU, loaded on
+    a CPU-only machine). Like any pickle, only load files you trust.
+
+    Args:
+        path: Pickle written by measure_similarity_v2.py --embed or
+            create_corpus_embeddings.py.
+        map_location: Device for the tensors, as for torch.load.
+    """
+    with open(path, 'rb') as fh:
+        return _DeviceUnpickler(fh, map_location).load()
 
 def get_3letter_res_name(res_code):
     lookup = dict(RESIDUE_LIST)

@@ -404,3 +404,20 @@ def test_fill_from_config_cli_overrides(tmp_path):
     assert args.model_file == 'cli.pt'
     assert args.proteograms_dir == '/cfg/proteograms'
     assert args.usalign_results is None
+
+
+def test_load_embeddings_remaps_device(tmp_path):
+    """Plain-pickled embeddings are restored on map_location, not on the
+    device they were saved from (GPU-made embeddings on a CPU machine)."""
+    import pickle
+    from proteogram.common import load_embeddings
+    data = {'d1abca_.png': torch.arange(4.0).view(1, 4)}
+    path = tmp_path / 'emb.pkl'
+    with open(path, 'wb') as fh:
+        pickle.dump(data, fh)
+
+    loaded = load_embeddings(str(path), map_location='cpu')
+    torch.testing.assert_close(loaded['d1abca_.png'], data['d1abca_.png'])
+    # 'meta' stands in for "a device other than the one it was saved on".
+    meta = load_embeddings(str(path), map_location='meta')
+    assert meta['d1abca_.png'].device.type == 'meta'

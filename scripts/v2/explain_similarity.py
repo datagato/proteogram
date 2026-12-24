@@ -40,8 +40,10 @@ Batch (worst-performing queries)
 
 import argparse
 import os
-import pickle
 import sys
+
+import matplotlib
+matplotlib.use('agg')  # figures are only saved to disk; no Tk needed
 
 import torch
 
@@ -57,6 +59,7 @@ from proteogram.v2.gradcam import (
 from proteogram.common import (
     PROTEOGRAM_IMAGE_EXTENSIONS,
     index_proteogram_images,
+    load_embeddings,
     read_yaml,
 )
 
@@ -80,8 +83,9 @@ def _load_img2vec(config: dict, device: str) -> Img2Vec:
 
     if embed_file and os.path.exists(embed_file):
         try:
-            with open(embed_file, 'rb') as fh:
-                img_sim.dataset = pickle.load(fh)
+            # Map tensors to this device: embeddings made on a GPU would
+            # otherwise fail to load on a CPU-only machine.
+            img_sim.dataset = load_embeddings(embed_file, map_location=device)
         except Exception as exc:
             raise RuntimeError(
                 f'Failed to load embeddings from {embed_file}. '\
