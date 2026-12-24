@@ -43,12 +43,11 @@ from typing import Callable, Optional, Sequence
 import numpy as np
 
 from .masking import (
-    active_residues,
+    ResidueGrid,
     cosine,
     embed_array,
     mask_channels,
     mask_residues,
-    neutral_like,
 )
 
 
@@ -229,57 +228,68 @@ def channel_shapley(embed_net, device, query_arr: np.ndarray,
 # ---------------------------------------------------------------------------
 
 def residue_shapley(embed_net, device, query_arr: np.ndarray, target_emb,
+                    grid: ResidueGrid,
                     n_permutations: int = 3,
                     rng: Optional[np.random.Generator] = None,
                     residues: Optional[Sequence[int]] = None) -> np.ndarray:
     """Per-residue Shapley values via permutation sampling.
 
-    Unlike Grad-CAM — whose 7x7 feature map upsamples to ~29x29-pixel blocks —
-    this resolves individual residues, because a residue genuinely is one
-    player here.
+    Unlike Grad-CAM — whose last-conv feature map upsamples to blocks many
+    pixels wide — this resolves individual residues, because a residue
+    genuinely is one player here.  A player is every pixel the residue owns,
+    in both triangles (see :class:`~proteogram.v2.masking.ResidueGrid`).
 
-    Padding residues are excluded automatically (they cannot change the score,
-    so spending forward passes on them is waste); their returned value is 0.
+    Residues cropped out of view are excluded automatically (they cannot
+    change the score, so spending forward passes on them is waste); their
+    returned value is 0.
 
     Args:
         embed_net:      Embedding network in eval mode.
         device:         Torch device.
-        query_arr:      ``uint8`` query proteogram ``(H, W, 3)``.
+        query_arr:      ``uint8`` query proteogram ``(S, S, 3)``.
         target_emb:     Precomputed target embedding ``(1, d)``.
+        grid:           Geometry of ``query_arr``
+                        (``ResidueGrid.for_image(query_path)``).
         n_permutations: Permutations to sample.  Cost is
-                        ``n_permutations * (n_active_residues + 1)`` forward
-                        passes.  Low values are noisy — raise until the values
+                        ``n_permutations * (n_players + 1)`` forward passes.
+                        Low values are noisy — raise until the values
                         stabilise.
         rng:            Optional numpy Generator.
-        residues:       Explicit player set; defaults to the non-padding
-                        residues detected in ``query_arr``.
+        residues:       Explicit player set; defaults to every residue in view.
 
     Returns:
-        Float array of shape ``(H,)`` — one Shapley value per residue index,
-        zero for residues excluded from the player set.
+        Float array of shape ``(n_residues,)`` — one Shapley value per
+        residue, zero for residues excluded from the player set.
     """
-    n = query_arr.shape[0]
-    active = np.asarray(residues if residues is not None
-                        else active_residues(query_arr), dtype=int)
-    if active.size == 0:
-        return np.zeros(n, dtype=np.float64)
+    players = np.asarray(residues if residues is not None
+                         else grid.visible_residues(), dtype=int)
+    phi = np.zeros(grid.n_residues, dtype=np.float64)
+    if players.size == 0:
+        return phi
 
     def value_fn(coalition: frozenset) -> float:
-        kept = active[list(coalition)] if coalition else []
-        masked = mask_residues(query_arr, kept, keep=True)
+        kept = players[sorted(coalition)]
+        masked = mask_residues(query_arr, kept, grid, keep=True)
         return cosine(embed_array(embed_net, masked, device), target_emb)
 
-    phi_active = permutation_shapley(value_fn, len(active), n_permutations, rng)
-
-    phi = np.zeros(n, dtype=np.float64)
-    phi[active] = phi_active
+    phi[players] = permutation_shapley(value_fn, len(players),
+                                       n_permutations, rng)
     return phi
 
 
-def residue_shapley_map(phi: np.ndarray) -> np.ndarray:
-    """Broadcast per-residue Shapley values to an ``(H, W)`` map for plotting.
+def residue_shapley_map(phi: np.ndarray, grid: ResidueGrid) -> np.ndarray:
+    """Broadcast per-residue Shapley values to an ``(S, S)`` map for plotting.
 
-    Pixel (i, j) receives the mean of the two residues' values, matching the
-    fact that the pixel encodes their interaction.
+    Each pixel receives the mean of the two residues whose interaction it
+    encodes — (i, j) in the upper triangle, (N−1−i, N−1−j) in the lower —
+    and padding is 0.
     """
-    return (phi[:, None] + phi[None, :]) / 2.0
+    res = grid.line_residues()
+    valid = res >= 0
+    up = np.where(valid, res, 0)
+    lo = np.where(valid, grid.n_residues - 1 - res, 0)
+    a = np.where(grid.upper, up[:, None], lo[:, None])
+    b = np.where(grid.upper, up[None, :], lo[None, :])
+    out = (phi[a] + phi[b]) / 2.0
+    out[~(valid[:, None] & valid[None, :])] = 0.0
+    return out

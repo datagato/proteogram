@@ -25,8 +25,8 @@ model, whatever its heatmaps look like.
 Methods compared
 ----------------
 - ``gradcam``   — the combined Grad-CAM map (``GradCAM.compute``).  Note this
-  is computed at the last conv layer (7x7 for a 200x200 proteogram) and
-  bilinearly upsampled, so it cannot resolve individual residue pairs.
+  is computed at the last conv layer (input size / 32 per side for ResNets)
+  and bilinearly upsampled, so it cannot resolve individual residue pairs.
 - ``gradxinput`` — the baseline-corrected Grad × Input attribution
   (``GradCAM.compute_decomposed``), summed over the three channels.  This one
   is genuinely per-pixel.
@@ -41,10 +41,11 @@ Methods compared
 
 Granularity
 -----------
-``--granularity residue`` (default) masks whole residues (row i + column i
-together), which matches how a proteogram encodes structure and is the fair
-setting for comparing against the coarse Grad-CAM map.  ``pixel`` masks
-individual residue *pairs*.
+``--granularity residue`` (default) masks whole residues — every pixel a
+residue owns: row/column i of the upper triangle and row/column N−1−i of the
+180°-rotated lower triangle (see ``masking.ResidueGrid``).  That matches how a
+proteogram encodes structure and is the fair setting for comparing against
+the coarse Grad-CAM map.  ``pixel`` masks individual pixels.
 
 Usage
 -----
@@ -75,6 +76,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 from proteogram.v2 import Img2Vec
 from proteogram.v2.gradcam import GradCAM, configure_preprocessing_from_meta
 from proteogram.v2.masking import (
+    ResidueGrid,
     apply_mask,
     cosine,
     embed_array,
@@ -98,36 +100,37 @@ RESIDUE_ONLY_METHODS = ('shapley',)
 # Region ordering
 # ---------------------------------------------------------------------------
 
-def ordered_regions(attr, granularity: str, rng) -> list:
+def ordered_regions(attr, granularity: str, rng, grid: ResidueGrid) -> list:
     """Return regions ordered most- to least-important.
 
     Each region is either a residue index (``residue``) or a flat pixel index
-    (``pixel``).
+    (``pixel``).  Only residues / pixels of the protein itself are ordered;
+    padding is excluded, since masking it changes nothing.
 
     Args:
-        attr:        ``(H, W)`` pixel attribution map, a ``(H,)`` per-residue
-                     score vector, or ``None`` for a random ordering.
+        attr:        ``(S, S)`` pixel attribution map, a ``(n_residues,)``
+                     per-residue score vector, or ``None`` for a random
+                     ordering.
         granularity: ``residue`` or ``pixel``.
         rng:         Numpy Generator used for the random ordering.
+        grid:        Geometry of the query proteogram.
     """
     if granularity == 'residue':
+        players = grid.visible_residues()
         if attr is None:
-            order = np.arange(200)
-            rng.shuffle(order)
-            return list(order)
-        scores = attr if attr.ndim == 1 else residue_scores(attr)
-        return list(np.argsort(-scores))
+            return list(rng.permutation(players))
+        scores = attr if attr.ndim == 1 else residue_scores(attr, grid)
+        return list(players[np.argsort(-scores[players], kind='stable')])
 
     # pixel granularity
+    pixels = np.flatnonzero(grid.region)
     if attr is None:
-        order = np.arange(200 * 200)
-        rng.shuffle(order)
-        return list(order)
+        return list(rng.permutation(pixels))
     if attr.ndim == 1:
         raise ValueError(
             'per-residue attribution cannot order individual pixels; '
             'run this method with --granularity residue')
-    return list(np.argsort(-attr.ravel()))
+    return list(pixels[np.argsort(-attr.ravel()[pixels], kind='stable')])
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +143,7 @@ def _auc(xs: np.ndarray, ys: np.ndarray) -> float:
 
 
 def curve(embed_net, device, query_arr, target_emb, order, granularity,
-          n_steps: int, insertion: bool) -> tuple:
+          n_steps: int, insertion: bool, grid: ResidueGrid) -> tuple:
     """Compute a deletion or insertion curve.
 
     Returns (fractions, cosine values, AUC).
@@ -151,7 +154,8 @@ def curve(embed_net, device, query_arr, target_emb, order, granularity,
     for f in fractions:
         k = int(round(f * total))
         regions = order[:k]
-        arr = apply_mask(query_arr, regions, granularity, keep=insertion)
+        arr = apply_mask(query_arr, regions, granularity, keep=insertion,
+                         grid=grid)
         emb = embed_array(embed_net, arr, device)
         sims.append(cosine(emb, target_emb))
     sims = np.array(sims)
@@ -225,6 +229,7 @@ def main():
                 continue
 
             q_arr = load_padded_array(q_path)
+            q_grid = ResidueGrid.for_image(q_path)
             t_arr = load_padded_array(t_path)
             t_emb = embed_array(img2vec.embed, t_arr, img2vec.device)
             base_sim = cosine(embed_array(img2vec.embed, q_arr, img2vec.device),
@@ -243,17 +248,19 @@ def main():
             # n_permutations * (n_residues + 1) forward passes per pair.
             if not args.no_shapley and args.granularity == 'residue':
                 maps['shapley'] = residue_shapley(
-                    img2vec.embed, img2vec.device, q_arr, t_emb,
+                    img2vec.embed, img2vec.device, q_arr, t_emb, q_grid,
                     n_permutations=args.shapley_permutations, rng=rng)
 
             for method, amap in maps.items():
-                order = ordered_regions(amap, args.granularity, rng)
+                order = ordered_regions(amap, args.granularity, rng, q_grid)
                 _, del_sims, del_auc = curve(
                     img2vec.embed, img2vec.device, q_arr, t_emb, order,
-                    args.granularity, args.n_steps, insertion=False)
+                    args.granularity, args.n_steps, insertion=False,
+                    grid=q_grid)
                 _, ins_sims, ins_auc = curve(
                     img2vec.embed, img2vec.device, q_arr, t_emb, order,
-                    args.granularity, args.n_steps, insertion=True)
+                    args.granularity, args.n_steps, insertion=True,
+                    grid=q_grid)
                 rows.append({
                     'category': category,
                     'query_id': query_id,

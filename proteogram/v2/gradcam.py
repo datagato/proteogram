@@ -22,6 +22,8 @@ Typical usage
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
+from functools import cached_property
 from typing import Optional
 
 import numpy as np
@@ -179,6 +181,167 @@ def load_model_input_array(image_path: str) -> np.ndarray:
     if _PREPROCESS["resize"]:
         return np.array(img.convert("RGB").resize((size, size)))
     return _pad_to_size(img, target=size, fill=NEUTRAL_PIXEL_VALUE)
+
+
+@dataclass(frozen=True)
+class ResidueGrid:
+    """Where each residue's interactions sit in the model-input image.
+
+    A v2 proteogram of an N-residue chain is an N×N image holding two
+    different triangles (see ``ProteogramV2.calculate_proteogram``):
+
+    - **upper** (column > row, plus the diagonal): VdW / distance maps as
+      computed, so pixel (i, j) is the residue-i / residue-j interaction;
+    - **lower** (column < row): electrostatic / hydrophobicity maps rotated by
+      180°, so pixel (i, j) is the residue-(N−1−i) / residue-(N−1−j)
+      interaction.
+
+    Residue r therefore owns row r and column r of the upper triangle, and row
+    N−1−r and column N−1−r of the lower triangle.
+
+    The model sees that image centre-padded / cropped to ``size`` (pad mode,
+    ``offset = (size − N) // 2``, one pixel per residue) or resized to
+    ``size`` (resize mode, ``scale = size / N`` pixels per residue).  Which
+    triangle a pixel is in is decided in *residue* space (residue of its
+    column ≥ residue of its row), so a resized residue's self-interaction
+    block stays whole on the upper side of the diagonal.
+
+    In resize mode with N > size several residues share a pixel line, so
+    residue-level masking and scores are exact only up to that resolution.
+    """
+
+    n_residues: int
+    size: int
+    offset: int = 0
+    scale: float = 1.0
+
+    @classmethod
+    def for_length(cls, n_residues: int) -> "ResidueGrid":
+        """Grid for an N-residue proteogram under the active preprocessing."""
+        n = int(n_residues)
+        if n <= 0:
+            raise ValueError(f"n_residues must be positive, got {n}")
+        size = _PREPROCESS["size"]
+        if _PREPROCESS["resize"]:
+            return cls(n, size, 0, size / n)
+        # _pad_to_size: centre-pad when smaller, keep the top-left when larger.
+        return cls(n, size, max(size - n, 0) // 2, 1.0)
+
+    @classmethod
+    def for_image(cls, image_path: str) -> "ResidueGrid":
+        """Grid for a proteogram file (reads only the image header)."""
+        with Image.open(image_path) as img:
+            w, h = img.size
+        if w != h:
+            raise ValueError(
+                f"Proteogram {image_path} is {w}x{h}; expected a square N×N image.")
+        return cls.for_length(w)
+
+    def spans(self, residues) -> tuple[np.ndarray, np.ndarray]:
+        """Half-open pixel-line range ``[lo, hi)`` of each residue, clipped to
+        the image (``lo == hi`` for a residue cropped out of view).
+
+        Residues are in upper-triangle coordinates; pass ``n_residues − 1 − r``
+        for the lower triangle.
+        """
+        r = np.asarray(residues, dtype=np.int64)
+        lo = self.offset + np.floor(r * self.scale).astype(np.int64)
+        hi = np.maximum(self.offset + np.ceil((r + 1) * self.scale).astype(np.int64),
+                        lo + 1)
+        lo, hi = np.clip(lo, 0, self.size), np.clip(hi, 0, self.size)
+        return lo, hi
+
+    def lines(self, residues) -> np.ndarray:
+        """Boolean ``(size,)`` vector of the pixel lines covering ``residues``."""
+        sel = np.zeros(self.size, dtype=bool)
+        lo, hi = self.spans(np.fromiter(residues, dtype=np.int64))
+        if self.scale == 1.0:                 # pad mode: one line per residue
+            sel[lo[hi > lo]] = True
+            return sel
+        for a, b in zip(lo, hi):
+            sel[a:b] = True
+        return sel
+
+    @cached_property
+    def region(self) -> np.ndarray:
+        """``(size, size)`` mask of pixels inside the protein (not padding)."""
+        valid = self.line_residues() >= 0
+        return _readonly(valid[:, None] & valid[None, :])
+
+    @cached_property
+    def upper(self) -> np.ndarray:
+        """``(size, size)`` mask of the upper triangle incl. the diagonal,
+        decided in residue space.  Its complement within :attr:`region` is
+        the lower triangle."""
+        res = self.line_residues()
+        return _readonly(res[None, :] >= res[:, None])
+
+    def pixel_mask(self, residues) -> np.ndarray:
+        """Boolean ``(size, size)`` mask of every pixel owned by ``residues``.
+
+        Upper triangle: rows/columns of ``r``.  Lower triangle: rows/columns of
+        ``N − 1 − r``.  Padding is never owned.  The union over a residue set
+        is built in one pass.
+        """
+        r = np.fromiter(residues, dtype=np.int64)
+        up = self.lines(r)
+        lo = self.lines(self.n_residues - 1 - r)
+        return ((((up[:, None] | up[None, :]) & self.upper)
+                 | ((lo[:, None] | lo[None, :]) & ~self.upper))
+                & self.region)
+
+    def line_residues(self) -> np.ndarray:
+        """Upper-triangle residue index of each pixel line, −1 for padding."""
+        p = np.arange(self.size)
+        r = np.floor((p - self.offset + 0.5) / self.scale).astype(np.int64)
+        r[(r < 0) | (r >= self.n_residues)] = -1
+        return r
+
+    def visible_residues(self) -> np.ndarray:
+        """Residues owning at least one pixel of the model input."""
+        r = np.arange(self.n_residues)
+        lo, hi = self.spans(r)
+        mlo, mhi = self.spans(self.n_residues - 1 - r)
+        # A residue cropped out of the upper triangle (N > size) can still be
+        # in view through its mirrored lower-triangle line.
+        return r[(hi > lo) | (mhi > mlo)]
+
+    def residue_centre(self, residues) -> np.ndarray:
+        """Pixel coordinate of each residue's upper-triangle line centre."""
+        r = np.asarray(residues, dtype=np.float64)
+        return self.offset + (r + 0.5) * self.scale - 0.5
+
+
+def _readonly(a: np.ndarray) -> np.ndarray:
+    a.setflags(write=False)
+    return a
+
+
+def _label_residue_axes(axes, sequence: str, max_ticks: int = 20) -> None:
+    """Put residue-index / amino-acid tick labels on image axes.
+
+    Ticks sit on each residue's pixel line under the active pad/resize
+    preprocessing.  They index the **upper** triangle; the lower triangle is
+    rotated 180°, so there pixel line i is residue N−1−i.
+    """
+    grid = ResidueGrid.for_length(len(sequence))
+    residues = np.arange(grid.n_residues)
+    centres = grid.residue_centre(residues)
+    in_view = (centres >= 0) & (centres < grid.size)     # cropped tail drops out
+    residues, centres = residues[in_view], centres[in_view]
+    step = max(1, len(residues) // max_ticks)
+    ticks, pos = residues[::step], centres[::step]
+    labels = [f"{i}\n{sequence[i]}" for i in ticks]
+    for ax in axes:
+        ax.axis("on")
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        ax.set_xticks(pos)
+        ax.set_xticklabels(labels, fontsize=6)
+        ax.set_yticks(pos)
+        ax.set_yticklabels(labels, fontsize=6)
+        ax.tick_params(axis="both", length=2)
+    axes[0].set_ylabel("residue (upper triangle; lower is N−1−i)", fontsize=7)
 
 
 def _preprocess_image(image_path: str) -> torch.Tensor:
@@ -362,7 +525,7 @@ class GradCAM:
             target_name:    Protein ID of the target.
             output_dir:     Directory where the PNG is written.
             query_sequence: Optional 1-letter amino acid sequence.  When
-                            provided and ≤ 200 residues, residue tick labels are
+                            provided, residue tick labels are
                             added to the axes.
 
         Returns:
@@ -400,17 +563,8 @@ class GradCAM:
         axes[2].axis("off")
         plt.colorbar(overlay, ax=axes[2], fraction=0.046, pad=0.04)
 
-        # Optional residue-index tick labels
-        if query_sequence and 0 < len(query_sequence) <= 200:
-            step = max(1, len(query_sequence) // 20)
-            ticks = list(range(0, len(query_sequence), step))
-            labels = [f"{i}\n{query_sequence[i]}" for i in ticks]
-            for ax in axes:
-                ax.set_xticks(ticks)
-                ax.set_xticklabels(labels, fontsize=6)
-                ax.set_yticks(ticks)
-                ax.set_yticklabels(labels, fontsize=6)
-                ax.tick_params(axis="both", length=2)
+        if query_sequence:
+            _label_residue_axes(axes, query_sequence)
 
         plt.tight_layout()
         stem = f"{query_name}_vs_{target_name}"
@@ -629,17 +783,8 @@ class GradCAM:
             ax.axis("off")
             plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
 
-        # Optional residue-index tick labels
-        if query_sequence and 0 < len(query_sequence) <= 200:
-            step = max(1, len(query_sequence) // 20)
-            ticks = list(range(0, len(query_sequence), step))
-            labels = [f"{i}\n{query_sequence[i]}" for i in ticks]
-            for ax in axes:
-                ax.set_xticks(ticks)
-                ax.set_xticklabels(labels, fontsize=6)
-                ax.set_yticks(ticks)
-                ax.set_yticklabels(labels, fontsize=6)
-                ax.tick_params(axis="both", length=2)
+        if query_sequence:
+            _label_residue_axes(axes, query_sequence)
 
         stem = f"{query_name}_vs_{target_name}"
         out_path = os.path.join(output_dir, f"{stem}_gradcam_decomposed.png")

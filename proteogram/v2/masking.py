@@ -17,8 +17,15 @@ written for structural zeros by ``normalisation.ZERO_FILL_VALUE``.  Using the
 sentinel rather than 0 matters: 0 is a meaningful (very low) energy, whereas
 128 is what the pipeline already writes where there is genuinely nothing.
 
-Because a proteogram pixel (i, j) encodes the interaction between residues i
-and j, "masking residue i" means masking row i *and* column i together.
+Which pixels belong to a residue
+--------------------------------
+A proteogram pixel encodes the interaction of two residues, but the two
+triangles are laid out differently: the upper triangle holds residue pair
+(i, j) at pixel (i, j), while the lower triangle is rotated by 180° and holds
+pair (N−1−i, N−1−j) there.  "Masking residue r" therefore means row/column r
+of the upper triangle *and* row/column N−1−r of the lower triangle, shifted
+and scaled by the pad/resize preprocessing.  :class:`ResidueGrid` owns that
+geometry, so every residue-level helper here takes one.
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ from .gradcam import (
     IMAGENET_MEAN,
     IMAGENET_STD,
     NEUTRAL_PIXEL_VALUE,
+    ResidueGrid,
     _pad_to_size,
     load_model_input_array,
 )
@@ -96,32 +104,17 @@ def neutral_like(arr: np.ndarray) -> np.ndarray:
     return np.full_like(arr, NEUTRAL_PIXEL_VALUE)
 
 
-def active_residues(arr: np.ndarray) -> np.ndarray:
-    """Return indices of residues that actually carry signal.
-
-    A proteogram for an N-residue protein is padded up to 200x200 with the
-    neutral value, so rows beyond N are empty.  Treating those as players in a
-    Shapley computation wastes forward passes on regions that cannot change the
-    score, so callers use this to restrict the player set to real residues.
-
-    Args:
-        arr: ``uint8`` proteogram array ``(H, W, 3)``.
-
-    Returns:
-        Integer array of residue indices whose row or column is not entirely
-        neutral.
-    """
-    non_neutral = (arr != NEUTRAL_PIXEL_VALUE).any(axis=2)   # (H, W)
-    return np.flatnonzero(non_neutral.any(axis=1) | non_neutral.any(axis=0))
-
-
-def mask_residues(arr: np.ndarray, residues: Iterable[int],
+def mask_residues(arr: np.ndarray, residues: Iterable[int], grid: ResidueGrid,
                   keep: bool = False) -> np.ndarray:
-    """Mask (or keep only) whole residues — row i plus column i.
+    """Mask (or keep only) whole residues — every pixel they own.
+
+    Residue r owns row/column r of the upper triangle and row/column N−1−r of
+    the lower triangle (see :class:`ResidueGrid`).
 
     Args:
-        arr:      ``uint8`` proteogram ``(H, W, 3)``.
-        residues: Residue indices to act on.
+        arr:      ``uint8`` proteogram ``(S, S, 3)`` as the model sees it.
+        residues: Residue indices (0 … N−1) to act on.
+        grid:     Geometry of ``arr``, e.g. ``ResidueGrid.for_image(path)``.
         keep:     If ``False`` (deletion), the listed residues are set to the
                   neutral value.  If ``True`` (insertion), everything *except*
                   the listed residues is neutral.
@@ -129,17 +122,16 @@ def mask_residues(arr: np.ndarray, residues: Iterable[int],
     Returns:
         A new ``uint8`` array; ``arr`` is not modified.
     """
+    if arr.shape[:2] != (grid.size, grid.size):
+        raise ValueError(f'array is {arr.shape[:2]} but grid is '
+                         f'{grid.size}x{grid.size}')
+    owned = grid.pixel_mask(residues)
     if keep:
         out = neutral_like(arr)
-        for i in residues:
-            out[i, :, :] = arr[i, :, :]
-            out[:, i, :] = arr[:, i, :]
+        out[owned] = arr[owned]
         return out
-
     out = arr.copy()
-    for i in residues:
-        out[i, :, :] = NEUTRAL_PIXEL_VALUE
-        out[:, i, :] = NEUTRAL_PIXEL_VALUE
+    out[owned] = NEUTRAL_PIXEL_VALUE
     return out
 
 
@@ -183,7 +175,8 @@ def mask_channels(arr: np.ndarray, channels: Iterable[int],
 
 
 def apply_mask(arr: np.ndarray, regions, granularity: str,
-               keep: bool = False) -> np.ndarray:
+               keep: bool = False,
+               grid: Optional[ResidueGrid] = None) -> np.ndarray:
     """Dispatch to :func:`mask_residues` or :func:`mask_pixels`.
 
     Args:
@@ -191,20 +184,52 @@ def apply_mask(arr: np.ndarray, regions, granularity: str,
         regions:     Residue indices or flat pixel indices.
         granularity: ``"residue"`` or ``"pixel"``.
         keep:        Deletion (``False``) or insertion (``True``) semantics.
+        grid:        Required for ``"residue"`` granularity.
     """
     if granularity == 'residue':
-        return mask_residues(arr, regions, keep=keep)
+        if grid is None:
+            raise ValueError('residue granularity needs the ResidueGrid')
+        return mask_residues(arr, regions, grid, keep=keep)
     return mask_pixels(arr, regions, keep=keep)
 
 
-def residue_scores(attr_map: np.ndarray) -> np.ndarray:
-    """Collapse an ``(H, W)`` pixel attribution map to a per-residue score.
+def residue_scores(attr_map: np.ndarray, grid: ResidueGrid) -> np.ndarray:
+    """Collapse an ``(S, S)`` pixel attribution map to one score per residue.
 
-    Residue i owns row i and column i, so its score is the mean attribution
-    over both.
+    A residue's score is the mean attribution over the pixels it owns
+    (:meth:`ResidueGrid.pixel_mask`): row/column r of the upper triangle plus
+    row/column N−1−r of the lower triangle, padding excluded.
+
+    Computed for all residues at once from 2-D prefix sums, by
+    inclusion–exclusion on each triangle (row ∪ column = row + column − the
+    span×span block where they cross), so cost is O(S²) rather than one
+    O(S²) mask per residue.
+
+    Returns:
+        Float array of shape ``(n_residues,)``; 0 for residues out of view.
     """
-    n = attr_map.shape[0]
-    return np.array([
-        (attr_map[i, :].sum() + attr_map[:, i].sum()) / (2 * n)
-        for i in range(n)
-    ])
+    attr = np.asarray(attr_map, dtype=np.float64)
+    if attr.shape != (grid.size, grid.size):
+        raise ValueError(f'attribution map is {attr.shape} but grid is '
+                         f'{grid.size}x{grid.size}')
+    upper = grid.upper & grid.region
+    lower = ~grid.upper & grid.region
+
+    r = np.arange(grid.n_residues)
+    up_span = grid.spans(r)
+    lo_span = grid.spans(grid.n_residues - 1 - r)
+
+    def owned_total(values: np.ndarray, tri: np.ndarray, span) -> np.ndarray:
+        """Sum of ``values`` over (rows ∪ cols in span) ∩ tri, per residue."""
+        v = np.where(tri, values, 0.0)
+        line = np.concatenate(([0.0], np.cumsum(v.sum(axis=1) + v.sum(axis=0))))
+        integral = np.zeros((grid.size + 1, grid.size + 1))
+        integral[1:, 1:] = v.cumsum(axis=0).cumsum(axis=1)
+        a, b = span
+        block = integral[b, b] - integral[a, b] - integral[b, a] + integral[a, a]
+        return line[b] - line[a] - block
+
+    ones = np.ones_like(attr)
+    total = owned_total(attr, upper, up_span) + owned_total(attr, lower, lo_span)
+    count = owned_total(ones, upper, up_span) + owned_total(ones, lower, lo_span)
+    return np.divide(total, count, out=np.zeros_like(total), where=count > 0)

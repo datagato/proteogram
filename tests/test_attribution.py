@@ -2,6 +2,8 @@
 
 These pin down the properties the docs rely on:
 - masking replaces regions with the neutral sentinel 128, never 0
+- a residue owns row/col r of the upper triangle AND row/col N-1-r of the
+  180-degree-rotated lower triangle, under pad, crop and resize preprocessing
 - exact Shapley satisfies efficiency, symmetry and the null-player axiom
 - permutation Shapley converges to the exact values
 - channel_shapley's efficiency_residual is ~0 on a real (tiny) network
@@ -15,10 +17,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from proteogram.v2.gradcam import NEUTRAL_PIXEL_VALUE, GradCAM
+from proteogram.v2 import gradcam
+from proteogram.v2.gradcam import (
+    NEUTRAL_PIXEL_VALUE,
+    GradCAM,
+    ResidueGrid,
+    _pad_to_size,
+    configure_preprocessing,
+)
 from proteogram.v2.masking import (
     _TO_TENSOR,
-    active_residues,
     mask_channels,
     mask_pixels,
     mask_residues,
@@ -29,22 +37,61 @@ from proteogram.v2.shapley import (
     exact_shapley,
     permutation_shapley,
     residue_shapley,
+    residue_shapley_map,
 )
 from PIL import Image
 
 
-N = 16  # small square proteogram for fast tests
+N = 16        # model input grid (S) for fast tests
+N_RES = 10    # residues in the synthetic protein; centre-padded to N
+
+
+@pytest.fixture(autouse=True)
+def pad_mode_grid():
+    """Run every test on a pad-to-N grid and restore the global setting."""
+    saved = dict(gradcam._PREPROCESS)
+    configure_preprocessing(N, resize=False)
+    yield
+    gradcam._PREPROCESS.update(saved)
+
+
+def _pair_labels(n):
+    """Residue pair encoded at every pixel of an n x n proteogram.
+
+    Built the way ProteogramV2.calculate_proteogram lays out the triangles:
+    the upper triangle as computed, the lower one rotated by 180 degrees.
+    Returns (a, b): two (n, n) int arrays of the residues at each pixel.
+    """
+    i, j = np.indices((n, n))
+    upper = j >= i
+    a = np.where(upper, i, np.rot90(np.where(upper, i, 0), 2))
+    b = np.where(upper, j, np.rot90(np.where(upper, j, 0), 2))
+    return a, b
+
+
+def _owned_truth(n, residues):
+    a, b = _pair_labels(n)
+    r = np.asarray(list(residues))
+    return np.isin(a, r) | np.isin(b, r)
+
+
+def _synthetic_proteogram(n, seed=0):
+    rng = np.random.default_rng(seed)
+    real = rng.integers(0, 256, size=(n, n, 3), dtype=np.uint8)
+    real[real == NEUTRAL_PIXEL_VALUE] = 0  # keep "real" pixels non-neutral
+    return real
+
+
+@pytest.fixture
+def grid():
+    return ResidueGrid.for_length(N_RES)
 
 
 @pytest.fixture
 def arr():
-    """A padded proteogram: 10 real residues, the rest neutral padding."""
-    rng = np.random.default_rng(0)
-    a = np.full((N, N, 3), NEUTRAL_PIXEL_VALUE, dtype=np.uint8)
-    real = rng.integers(0, 256, size=(10, 10, 3), dtype=np.uint8)
-    real[real == NEUTRAL_PIXEL_VALUE] = 0  # keep "real" pixels non-neutral
-    a[:10, :10] = real
-    return a
+    """A model-input proteogram: N_RES real residues centre-padded to N."""
+    return _pad_to_size(Image.fromarray(_synthetic_proteogram(N_RES)), N,
+                        fill=NEUTRAL_PIXEL_VALUE)
 
 
 @pytest.fixture
@@ -68,24 +115,70 @@ def _embed_tensor(a):
 # masking
 # ---------------------------------------------------------------------------
 
-def test_active_residues_ignores_padding(arr):
-    assert active_residues(arr).tolist() == list(range(10))
+def test_grid_pad_mode_geometry(grid):
+    assert (grid.n_residues, grid.size, grid.offset, grid.scale) == (N_RES, N, 3, 1.0)
+    assert grid.visible_residues().tolist() == list(range(N_RES))
+    assert grid.line_residues().tolist() == [-1] * 3 + list(range(N_RES)) + [-1] * 3
 
 
-def test_mask_residues_uses_neutral_and_copies(arr):
+def test_grid_for_image_reads_size(tmp_path):
+    path = tmp_path / 'p.png'
+    Image.fromarray(_synthetic_proteogram(N_RES)).save(path)
+    assert ResidueGrid.for_image(str(path)) == ResidueGrid.for_length(N_RES)
+
+
+@pytest.mark.parametrize('residues', [[0], [4], [N_RES - 1], [1, 7], []])
+def test_pixel_mask_matches_triangle_layout_pad(grid, residues):
+    """Residue r owns every pixel whose encoded pair contains r — including
+    row/col N-1-r of the rotated lower triangle, not row/col r."""
+    expected = np.zeros((N, N), dtype=bool)
+    o = grid.offset
+    expected[o:o + N_RES, o:o + N_RES] = _owned_truth(N_RES, residues)
+    np.testing.assert_array_equal(grid.pixel_mask(residues), expected)
+
+
+def test_pixel_mask_matches_triangle_layout_crop():
+    """N > S: pad mode keeps the top-left S x S; the lower triangle still
+    maps through N-1-i of the *full* chain."""
+    n = N + 6
+    g = ResidueGrid.for_length(n)
+    assert g.offset == 0
+    for r in (0, 3, n - 1, n - 4):
+        np.testing.assert_array_equal(g.pixel_mask([r]),
+                                      _owned_truth(n, [r])[:N, :N])
+    # Residue n-1 is cropped from the upper triangle but visible in the lower.
+    assert n - 1 in g.visible_residues()
+
+
+def test_pixel_mask_matches_triangle_layout_resize():
+    configure_preprocessing(N, resize=True)
+    g = ResidueGrid.for_length(N // 2)              # 2 px per residue
+    assert g.scale == 2.0
+    for r in (0, 2, N // 2 - 1):
+        truth = np.kron(_owned_truth(N // 2, [r]), np.ones((2, 2), dtype=bool))
+        np.testing.assert_array_equal(g.pixel_mask([r]), truth.astype(bool))
+
+
+def test_mask_residues_uses_neutral_and_copies(arr, grid):
     orig = arr.copy()
-    out = mask_residues(arr, [2])
-    assert (out[2, :, :] == NEUTRAL_PIXEL_VALUE).all()
-    assert (out[:, 2, :] == NEUTRAL_PIXEL_VALUE).all()
-    assert (out[3, 3] == arr[3, 3]).all()
+    out = mask_residues(arr, [2], grid)
+    owned = grid.pixel_mask([2])
+    assert (out[owned] == NEUTRAL_PIXEL_VALUE).all()
+    np.testing.assert_array_equal(out[~owned], arr[~owned])
     np.testing.assert_array_equal(arr, orig)  # input untouched
 
 
-def test_mask_residues_keep_is_complement(arr):
-    out = mask_residues(arr, [2], keep=True)
-    np.testing.assert_array_equal(out[2, :, :], arr[2, :, :])
-    np.testing.assert_array_equal(out[:, 2, :], arr[:, 2, :])
-    assert (out[3, 4] == NEUTRAL_PIXEL_VALUE).all()
+def test_mask_residues_keep_is_complement(arr, grid):
+    out = mask_residues(arr, [2], grid, keep=True)
+    owned = grid.pixel_mask([2])
+    np.testing.assert_array_equal(out[owned], arr[owned])
+    assert (out[~owned] == NEUTRAL_PIXEL_VALUE).all()
+
+
+def test_mask_residues_rejects_mismatched_grid(arr):
+    configure_preprocessing(2 * N)
+    with pytest.raises(ValueError):
+        mask_residues(arr, [0], ResidueGrid.for_length(N_RES))
 
 
 def test_mask_pixels(arr):
@@ -106,12 +199,26 @@ def test_mask_channels(arr):
     assert (kept[:, :, [0, 2]] == NEUTRAL_PIXEL_VALUE).all()
 
 
-def test_residue_scores_row_plus_column():
-    m = np.zeros((4, 4))
-    m[1, :] = 1.0
-    s = residue_scores(m)
-    assert s[1] == pytest.approx((4 + 1) / 8)
-    assert s[0] == pytest.approx(1 / 8)
+@pytest.mark.parametrize('n_res,resize', [(N_RES, False), (N + 6, False),
+                                           (N // 2, True), (N + 3, True)])
+def test_residue_scores_is_mean_over_owned_pixels(n_res, resize):
+    """The prefix-sum implementation equals the brute-force mask mean."""
+    configure_preprocessing(N, resize=resize)
+    g = ResidueGrid.for_length(n_res)
+    attr = np.random.default_rng(3).normal(size=(N, N))
+    expected = [attr[g.pixel_mask([r])].mean() if g.pixel_mask([r]).any() else 0.0
+                for r in range(n_res)]
+    np.testing.assert_allclose(residue_scores(attr, g), expected, atol=1e-12)
+
+
+def test_residue_scores_sees_lower_triangle(grid):
+    """A lower-triangle pixel is credited to the residues it encodes, not to
+    its own row/column index (which the 180-degree rotation reverses)."""
+    o, r, s = grid.offset, 1, 5
+    attr = np.zeros((N, N))
+    attr[o + N_RES - 1 - r, o + N_RES - 1 - s] = 1.0   # encodes pair (r, s)
+    scores = residue_scores(attr, grid)
+    assert np.flatnonzero(scores).tolist() == [r, s]
 
 
 # ---------------------------------------------------------------------------
@@ -163,14 +270,28 @@ def test_channel_shapley_efficiency(net, arr):
     assert res['shap_sum'] == pytest.approx(res['explained_delta'], abs=1e-6)
 
 
-def test_residue_shapley_padding_gets_zero(net, arr):
+def test_residue_shapley_one_value_per_residue_and_efficient(net, arr, grid):
     with torch.no_grad():
-        t_emb = net(_embed_tensor(arr))
-    phi = residue_shapley(net, torch.device('cpu'), arr, t_emb,
+        t_emb = net(_embed_tensor(np.roll(arr, 1, axis=0)))
+        f_full = torch.nn.functional.cosine_similarity(
+            net(_embed_tensor(arr)), t_emb).item()
+        f_none = torch.nn.functional.cosine_similarity(
+            net(_embed_tensor(mask_residues(arr, [], grid, keep=True))),
+            t_emb).item()
+    phi = residue_shapley(net, torch.device('cpu'), arr, t_emb, grid,
                           n_permutations=2, rng=np.random.default_rng(0))
-    assert phi.shape == (N,)
-    assert (phi[10:] == 0).all()
-    assert np.abs(phi[:10]).sum() > 0
+    assert phi.shape == (N_RES,)
+    assert np.abs(phi).sum() > 0
+    assert phi.sum() == pytest.approx(f_full - f_none, abs=1e-5)
+
+
+def test_residue_shapley_map_follows_triangles(grid):
+    phi = np.arange(N_RES, dtype=float)
+    m = residue_shapley_map(phi, grid)
+    a, b = _pair_labels(N_RES)
+    o = grid.offset
+    np.testing.assert_allclose(m[o:o + N_RES, o:o + N_RES], (phi[a] + phi[b]) / 2)
+    assert (m[:o] == 0).all() and (m[:, :o] == 0).all()
 
 
 # ---------------------------------------------------------------------------
@@ -227,3 +348,27 @@ def test_gradcam_uses_query_activations_not_target(arr):
     assert cos == pytest.approx(float(ref_cos), abs=1e-6)
     np.testing.assert_array_equal(GradCAM(model, device='cpu').compute(q, t),
                                   heatmap)
+
+
+# ---------------------------------------------------------------------------
+# Faithfulness script: region ordering
+# ---------------------------------------------------------------------------
+
+def test_ordered_regions_cover_protein_only(grid):
+    from validate_attribution_faithfulness import ordered_regions
+    rng = np.random.default_rng(0)
+
+    rand_res = ordered_regions(None, 'residue', rng, grid)
+    assert sorted(rand_res) == list(range(N_RES))
+
+    rand_px = ordered_regions(None, 'pixel', rng, grid)
+    assert sorted(rand_px) == np.flatnonzero(grid.region).tolist()
+
+    attr = np.random.default_rng(1).normal(size=(N, N))
+    by_res = ordered_regions(attr, 'residue', rng, grid)
+    scores = residue_scores(attr, grid)
+    assert by_res == list(np.argsort(-scores, kind='stable'))
+
+    by_px = ordered_regions(attr, 'pixel', rng, grid)
+    assert attr.ravel()[by_px[0]] == attr[grid.region].max()
+    assert len(by_px) == N_RES * N_RES
