@@ -35,7 +35,7 @@ Proteogram v2 extends the original approach by incorporating molecular dynamics 
 - **Van der Waals energies** - Attractive and repulsive Lennard-Jones interactions
 - **Electrostatic energies** - Attractive and repulsive reaction-field Coulomb interactions
 
-Each residue is represented by 1–4 beads, and the protein is simulated in explicit coarse-grained water with 0.15 M NaCl. The pipeline runs energy minimization, NVT and NPT equilibration (250 ps each) and 5 ns of production dynamics; the bead-pair energies are averaged over production snapshots and summed to residue pairs. The resulting 3-channel data (with 6 attributes in total) provides a richer representation of protein structure that accounts for dynamic conformational sampling and solvent effects.
+Each residue is represented by 1–6 beads, and the protein is simulated in explicit coarse-grained water with 0.15 M NaCl. The pipeline runs energy minimization, NVT and NPT equilibration (250 ps each) and 2 ns of production dynamics by default (`--production_ns`); the bead-pair energies are averaged over production snapshots and summed to residue pairs. The resulting 3-channel data (with 6 attributes in total) provides a richer representation of protein structure that accounts for dynamic conformational sampling and solvent effects.
 
 > **All-atom alternative.** The package also supports an all-atom pipeline (OpenMM with the AMBER ff19SB force field and explicit TIP3P water). It produces the same four energy maps at atomic resolution but is far slower (minutes to about an hour per protein, against seconds for Martini; see the timing tables under [System Requirements](#system-requirements)). **Coarse graining is the recommended path**, and the trained models and results in this repository use Martini Proteograms. Select the all-atom path by leaving `cg_method` empty in `config.yml` (or, for a single query, `--cg_method atomistic`).
 
@@ -46,7 +46,7 @@ For detailed information on the MD simulation methodology, see the two available
 
 The v2 Proteogram approach creates an NxN 3-channel image representation (where N is the residue length) by stacking three categories of physicochemical residue-level information in the upper triangle and three categories in the lower triangle, making v2 proteograms **asymmetric**:
 
-**Upper triangle** — MD-derived pairwise energies (Martini 3, averaged over the 5 ns production trajectory) and the hydrophobicity difference:
+**Upper triangle** — MD-derived pairwise energies (Martini 3, averaged over the 2 ns production trajectory) and the hydrophobicity difference:
 
 | Channel | Property | Description |
 |---------|----------|-------------|
@@ -417,7 +417,7 @@ model = MartiniNonBondedForceModel(
 vdw_attractive, vdw_repulsive, es_attractive, es_repulsive, dist_avg = model.run_full_pipeline(
     npt_steps=25000,            # NPT equilibration (25,000 steps ≈ 250 ps)
     nvt_steps=25000,            # NVT equilibration (25,000 steps ≈ 250 ps)
-    production_steps=250000,    # production run (250,000 steps ≈ 5 ns at 20 fs/step)
+    production_steps=100000,    # production run (100,000 steps = 2 ns at 20 fs/step)
     energy_calc_interval=5000,  # steps between energy-snapshot frames
     return_simulated_pdb=False,
     debug=True,

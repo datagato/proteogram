@@ -1,50 +1,57 @@
-"""Martini 3-inspired coarse-grained non-bonded force model for proteogram calculation.
+"""Martini 3 coarse-grained non-bonded force model for proteogram calculation.
 
-Multi-bead-per-residue CG model where each amino acid is represented by 1–4
-beads depending on residue type. Inspired by the Martini 3 force field
-(Souza et al., Nat. Methods 2021) but simplified for the proteogram pipeline:
-explicit CG water (W beads, ~4 H₂O each), Na⁺/Cl⁻ ions for charge
-neutralization and 0.15 M physiological salt, no dihedral terms.
+Multi-bead-per-residue CG model using the Martini 3 force field (Souza et al.,
+Nat. Methods 2021) with martinize2's martini3001 protein topology: Martini 3
+bead types, masses, bonds, constraints, angles, ring dihedrals, the TRP virtual
+site and secondary-structure-dependent backbone terms. Explicit CG water (W
+beads, ~4 H₂O each) and Na⁺/Cl⁻ ions neutralize the system and add 0.15 M salt.
+A martinize2-style BB elastic network and CYS–CYS disulfide constraints are on
+by default (``elastic_network`` / ``disulfides`` arguments). Not included: Gō
+model, charged termini and the optional side-chain "scFix" corrections.
 
 Residue representation
 ----------------------
 Each residue contributes one backbone (BB) bead at the N/CA/C/O centroid plus
-0–3 sidechain beads placed at sidechain atom centroids. Missing atoms fall back
-to CA automatically (common in sidechain-stripped or coarse PDBs).
+0–5 sidechain beads at centroids of the atoms martini3001 maps to them. Missing
+atoms fall back to CA automatically (common in sidechain-stripped PDBs).
 
   GLY                                          1 bead  (BB only)
   ALA/VAL/LEU/ILE/PRO/MET/CYS/
   SER/THR/ASN/GLN/ASP/GLU                      2 beads (BB + SC1)
-  LYS/ARG/HIS/PHE/TYR                          3 beads (BB + SC1 + SC2)
-  TRP                                          4 beads (BB + SC1 + SC2 + SC3)
+  LYS/ARG                                      3 beads (BB + SC1 + SC2)
+  HIS/PHE                                      4 beads (BB + 3-bead ring)
+  TYR                                          5 beads (BB + 4-bead ring)
+  TRP                                          6 beads (BB + 5 ring beads, SC3 a virtual site)
 
-Bead types and LJ parameters (Martini 3 ITP values, Souza et al. 2021)
------------------------------------------------------------------------
-  BB  — backbone (P2 coil):     σ=0.47 nm, ε=4.06 kJ/mol
-  C   — apolar regular (C1–C5): σ=0.47 nm, ε=3.39 kJ/mol  (MET)
-  SC  — apolar small (SC1–SC4): σ=0.41 nm, ε=2.35 kJ/mol  (VAL/LEU/ILE/PRO/LYS-SC1/PHE/TYR/TRP rings)
-  N   — polar (N1–N2):          σ=0.47 nm, ε=3.52 kJ/mol  (SER/THR/ASN/GLN/ARG-SC1)
-  Q   — charged (Q4):           σ=0.47 nm, ε=5.95 kJ/mol  (ASP/GLU q=−1; LYS/ARG q=+1)
-  TC  — tiny apolar (TC1–TC5):  σ=0.34 nm, ε=1.51 kJ/mol  (ALA/CYS sidechains; HIS/TRP small rings)
-  ION — Na⁺/Cl⁻ (TQ5):         σ=0.354 nm, ε=1.18 kJ/mol
+Bead types, masses and LJ parameters
+------------------------------------
+Every bead has its real Martini 3 particle type (e.g. SER SC1 = TP1, ARG SC1 =
+SC3, HIS = TC4/TN6d/TN5a). σ_ij and ε_ij for all 24 types used come straight
+from martini_v3.0.0.itp [nonbond_params] (no combining rule); see
+MARTINI_PAIR_SIGMA_NM / MARTINI_PAIR_EPS_KJ in proteogram/common/constants.py.
+Masses follow bead size: regular 72, small 54, tiny 36 Da; Na⁺ 36, Cl⁻ 35.453 Da.
 
 Bonded interactions
 -------------------
-  HarmonicBondForce   BB–BB inter-residue (k=3800, r0=0.35 nm)
-                      BB–SC intra-residue (k=3800, r0=0.27 nm)
-                      SC–SC intra-residue (k=2500, r0=0.27 nm)
-  HarmonicAngleForce  BB–BB–BB backbone angle (k=40 kJ/(mol·rad²)),
-                      θ₀ per-residue from DSSP: coil=127°, helix=96°, sheet=134°
-                      (falls back to coil for all if DSSP binary unavailable)
+  HarmonicBondForce     side-chain bonds (residue-specific r0 and k); coil BB–BB
+                        (0.350 nm, k=4000); sheet elastic bonds; elastic
+                        network (BB pairs ≤ 0.9 nm, > 3 residues apart, k=700)
+  Constraints           stiff side-chain bonds and rings; helical BB–BB
+                        (0.310 nm, or 0.330 nm next to a non-helical residue);
+                        disulfides (CYS SC1–SC1, 0.24 nm)
+  CustomAngleForce ×2   restricted bending for coil/turn/bend/sheet BB–BB–BB;
+                        cosine-harmonic for helix BB–BB–BB and side chains
+  PeriodicTorsionForce  helix BB–BB–BB–BB dihedrals
+  CustomTorsionForce    TYR/TRP ring impropers
+Secondary structure comes from DSSP; without it every residue is coil.
 
 Non-bonded interactions
 -----------------------
-  CustomNonbondedForce  LJ-12-6 with explicit pairwise σ/ε from martini_v3.0.0.itp
-                        via Discrete2DFunction (type-index lookup); replaces Lorentz-
-                        Berthelot combining rules, which deviate by up to 9 kJ/mol
-                        for key pairs (BB–ION, SC–Q, TC–Q).
-  CustomNonbondedForce  Coulomb (1/r) for charged beads
-  Exclusions            all intra-residue pairs + 1-2/1-3 backbone BB pairs
+  CustomNonbondedForce  LJ-12-6, explicit Martini 3 pair table via
+                        Discrete2DFunction, potential-shifted to zero at 1.1 nm
+  CustomNonbondedForce  reaction-field Coulomb, ε_r = 15, ε_rf = ∞, 1.1 nm
+  Exclusions            1-2/1-3 pairs over bonds and constraints, all
+                        intra-residue pairs for ring residues
 
 Output format
 -------------
@@ -63,7 +70,10 @@ fewer degrees of freedom per residue than all-atom).
 import gc
 import io
 import linecache
+import os
 import sys
+import tempfile
+import warnings
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional
@@ -75,50 +85,95 @@ from openmm.app import (
 )
 from openmm import (
     LangevinMiddleIntegrator, MonteCarloBarostat, Platform, System,
-    HarmonicBondForce, HarmonicAngleForce, CustomNonbondedForce, Vec3,
+    HarmonicBondForce, CustomAngleForce, PeriodicTorsionForce,
+    CustomTorsionForce, CustomNonbondedForce, LocalCoordinatesSite, Vec3,
     Discrete2DFunction,
 )
 from openmm.unit import (
     kelvin, picosecond, femtoseconds, nanometer,
-    kilojoules_per_mole, dalton, radian, bar,
+    kilojoules_per_mole, dalton, bar,
 )
 from Bio.PDB.PDBParser import PDBParser
 
 from ..common.constants import (
     RESIDUE_LIST,
     MODIFIED_RESIDUES_TO_STANDARD,
-    MARTINI_COULOMB_K         as _COULOMB_K,
-    MARTINI_SOLVENT_CUTOFF_NM as _SOLVENT_CUTOFF_NM,
-    MARTINI_RF_K              as _RF_K,
-    MARTINI_RF_C              as _RF_C,
-    MARTINI_SOLVENT_BUFFER_NM as _SOLVENT_BUFFER_NM,
-    MARTINI_SALT_CONC_M       as _SALT_CONC_M,
-    MARTINI_BEAD_TYPE_PARAMS  as _BEAD_TYPE_PARAMS,
-    MARTINI_BEAD_TYPE_INDEX   as _BEAD_TYPE_INDEX,
-    MARTINI_PAIR_SIGMA_NM     as _PAIR_SIGMA,
-    MARTINI_PAIR_EPS_KJ       as _PAIR_EPS,
-    MARTINI_BB_BB_K           as _BB_BB_K,
-    MARTINI_BB_BB_R0          as _BB_BB_R0,
-    MARTINI_BB_SC_K           as _BB_SC_K,
-    MARTINI_BB_SC_R0          as _BB_SC_R0,
-    MARTINI_SC_SC_K           as _SC_SC_K,
-    MARTINI_SC_SC_R0          as _SC_SC_R0,
-    MARTINI_BB_ANGLE_K        as _BB_ANGLE_K,
-    MARTINI_BB_ANGLE_THETA    as _BB_ANGLE_THETA,
-    MARTINI_BB_ANGLE_HELIX    as _BB_ANGLE_HELIX,
-    MARTINI_BB_ANGLE_SHEET    as _BB_ANGLE_SHEET,
-    MARTINI_BEAD_MASS_DA      as _BEAD_MASS_DA,
-    MARTINI_WATER_MASS        as _WATER_MASS,
-    MARTINI_ION_MASS_NA       as _ION_MASS_NA,
-    MARTINI_ION_MASS_CL       as _ION_MASS_CL,
-    MARTINI_RESIDUE_BEADS     as _RESIDUE_BEADS,
+    MARTINI_COULOMB_K            as _COULOMB_K,
+    MARTINI_SOLVENT_CUTOFF_NM    as _SOLVENT_CUTOFF_NM,
+    MARTINI_RF_K                 as _RF_K,
+    MARTINI_RF_C                 as _RF_C,
+    MARTINI_SOLVENT_BUFFER_NM    as _SOLVENT_BUFFER_NM,
+    MARTINI_SALT_CONC_M          as _SALT_CONC_M,
+    MARTINI_BEAD_TYPE_PARAMS     as _BEAD_TYPE_PARAMS,
+    MARTINI_BEAD_TYPE_INDEX      as _BEAD_TYPE_INDEX,
+    MARTINI_TYPE_MASS_DA         as _TYPE_MASS_DA,
+    MARTINI_PAIR_SIGMA_NM        as _PAIR_SIGMA,
+    MARTINI_PAIR_EPS_KJ          as _PAIR_EPS,
+    MARTINI_PAIR_LJ_REP_SHIFT_KJ as _LJ_REP_SHIFT,
+    MARTINI_PAIR_LJ_ATT_SHIFT_KJ as _LJ_ATT_SHIFT,
+    MARTINI_RESIDUES             as _RESIDUES,
+    MARTINI_DSSP_TO_SS           as _DSSP_TO_SS,
+    MARTINI_BB_BB_R0             as _BB_BB_R0,
+    MARTINI_BB_BB_K              as _BB_BB_K,
+    MARTINI_BB_BB_HELIX_R0       as _BB_BB_HELIX_R0,
+    MARTINI_BB_BB_HELIX_MIX_R0   as _BB_BB_HELIX_MIX_R0,
+    MARTINI_BBB_ANGLES           as _BBB_ANGLES,
+    MARTINI_BBB_HELIX_PRO_MIDDLE as _BBB_HELIX_PRO_MIDDLE,
+    MARTINI_BB_HELIX_DIHEDRAL    as _BB_HELIX_DIHEDRAL,
+    MARTINI_BB_SHEET_ELASTIC     as _BB_SHEET_ELASTIC,
+    MARTINI_USE_ELASTIC_NETWORK  as _USE_ELASTIC_NETWORK,
+    MARTINI_EN_FORCE_K           as _EN_FORCE_K,
+    MARTINI_EN_LOWER_NM          as _EN_LOWER_NM,
+    MARTINI_EN_UPPER_NM          as _EN_UPPER_NM,
+    MARTINI_EN_RES_MIN_DIST      as _EN_RES_MIN_DIST,
+    MARTINI_EN_EXCLUDE_PAIRS     as _EN_EXCLUDE_PAIRS,
+    MARTINI_USE_DISULFIDES       as _USE_DISULFIDES,
+    MARTINI_DISULFIDE_SG_CUTOFF_NM as _DISULFIDE_SG_CUTOFF_NM,
+    MARTINI_DISULFIDE_R0_NM      as _DISULFIDE_R0_NM,
+    MARTINI_WATER_MASS           as _WATER_MASS,
+    MARTINI_ION_MASS_NA          as _ION_MASS_NA,
+    MARTINI_ION_MASS_CL          as _ION_MASS_CL,
+)
+
+# Martini type of the dummy GLY backbone bead inserted at chain gaps.
+_DUMMY_BB_TYPE = _RESIDUES['GLY']['beads'][0][0]
+
+# Placeholder unit cell (P 1, 1 Å cube) for PDB files without a CRYST1 record.
+_PLACEHOLDER_CRYST1 = (
+    f"CRYST1{1.0:9.3f}{1.0:9.3f}{1.0:9.3f}{90.0:7.2f}{90.0:7.2f}{90.0:7.2f}"
+    f" {'P 1':<11}{1:4d}\n"
 )
 
 
-class MartiniNonBondedForceModel:
-    """Martini 3-inspired multi-bead CG MD model for residue-residue interaction maps.
+def _pdb_copy_with_cryst1(pdb_path: str) -> Optional[str]:
+    """Write a temporary copy of a PDB file with a CRYST1 record, for DSSP 4.0.x.
 
-    Each residue is represented by 1–4 beads depending on sidechain complexity.
+    The placeholder CRYST1 line goes just before the first ATOM/HETATM/MODEL
+    record. Returns the temporary file's path (the caller deletes it), or None
+    if the file already has a CRYST1 record or cannot be read.
+    """
+    try:
+        with open(pdb_path) as fh:
+            lines = fh.readlines()
+    except OSError:
+        return None
+    if any(line.startswith('CRYST1') for line in lines):
+        return None
+    first = next((i for i, line in enumerate(lines)
+                  if line.startswith(('ATOM', 'HETATM', 'MODEL'))), None)
+    if first is None:
+        return None
+    lines.insert(first, _PLACEHOLDER_CRYST1)
+    fd, tmp = tempfile.mkstemp(suffix='.pdb', prefix='dssp_')
+    with os.fdopen(fd, 'w') as fh:
+        fh.writelines(lines)
+    return tmp
+
+
+class MartiniNonBondedForceModel:
+    """Martini 3 multi-bead CG MD model for residue-residue interaction maps.
+
+    Each residue is represented by 1–6 beads depending on sidechain complexity.
     Bead positions are computed as centroids of the corresponding heavy atoms in
     the PDB (backbone atoms for BB; sidechain atom subsets for SC beads).
 
@@ -130,6 +185,10 @@ class MartiniNonBondedForceModel:
         temperature (Quantity): Simulation temperature.
         timestep (Quantity): Integration timestep (default 10 fs).
         use_gpu (bool): Use CUDA platform if True.
+        elastic_network (bool): Add the martinize2 BB elastic network
+            (default MARTINI_USE_ELASTIC_NETWORK).
+        disulfides (bool): Add CYS–CYS disulfide constraints
+            (default MARTINI_USE_DISULFIDES).
         topology: OpenMM Topology.
         positions: Bead positions (list of Vec3).
         system (System): OpenMM System.
@@ -141,7 +200,7 @@ class MartiniNonBondedForceModel:
     DEFAULT_TIMESTEP            = 10.0    # fs — equilibration (conservative while system settles)
     DEFAULT_PRODUCTION_TIMESTEP = 20.0    # fs — production (standard Martini 3 W-model timestep)
     DEFAULT_NVT_STEPS           = 25000   # 250 ps at 10 fs/step
-    DEFAULT_PRODUCTION_STEPS    = 250000  # 5 ns at 20 fs/step
+    DEFAULT_PRODUCTION_STEPS    = 100000  # 2 ns at 20 fs/step (energy maps plateau by ~2 ns)
     DEFAULT_REPORTING_INTERVAL = 2500
     DEFAULT_ENERGY_INTERVAL    = 5000
 
@@ -152,12 +211,16 @@ class MartiniNonBondedForceModel:
         temperature: float = DEFAULT_TEMPERATURE,
         timestep: float = DEFAULT_TIMESTEP,
         use_gpu: bool = False,
+        elastic_network: bool = _USE_ELASTIC_NETWORK,
+        disulfides: bool = _USE_DISULFIDES,
         **kwargs,
     ):
         self.pdb_path    = pdb_path
         self.output_dir  = Path(output_dir) if output_dir else Path(pdb_path).parent
         self.temperature = temperature * kelvin
         self.timestep    = timestep * femtoseconds
+        self.elastic_network = elastic_network
+        self.disulfides      = disulfides
         self.use_gpu     = use_gpu
         self.debug       = False
 
@@ -232,56 +295,94 @@ class MartiniNonBondedForceModel:
         except ImportError:
             pass
 
-    # ── secondary-structure backbone angles ───────────────────────────────────
+    # ── secondary structure ───────────────────────────────────────────────────
 
     @staticmethod
-    def _get_dssp_angles(model, pdb_path: str, residue_seq_info: list) -> list[float]:
-        """Return per-residue BB–BB–BB equilibrium angle (radians) from DSSP.
+    def _get_dssp_ss(model, pdb_path: str, residue_seq_info: list) -> list[str]:
+        """Return each residue's Martini secondary-structure class from DSSP.
 
-        Falls back to the generic coil angle for all residues if DSSP is
-        unavailable (binary not installed or Bio.PDB.DSSP import fails).
-
-        DSSP code mapping (Martini 3 protein FF):
-          H/G/I  → helix  96°
-          E/B    → sheet 134°
-          everything else → coil 127°
+        DSSP codes map to Martini classes as in martinize2 (vermouth
+        dssp.SS_CG): H/G/I → helix 'H', E/B → extended 'E', T → turn 'T',
+        S → bend 'S', anything else → coil 'C'. Residues DSSP does not report
+        (including dummy gap beads) are coil. If DSSP is unavailable (mkdssp
+        not installed, or Bio.PDB.DSSP fails), every residue is coil and a
+        warning is printed, since the helix and sheet backbone terms are then
+        never applied.
         """
-        default = [_BB_ANGLE_THETA] * len(residue_seq_info)
-        try:
-            from Bio.PDB.DSSP import DSSP
-            dssp = DSSP(model, pdb_path)
-            angles = []
-            for chain_id, seq_num in residue_seq_info:
-                key = (chain_id, (' ', seq_num, ' '))
-                if key in dssp:
-                    ss = dssp[key][2]
-                    if ss in ('H', 'G', 'I'):
-                        angles.append(_BB_ANGLE_HELIX)
-                    elif ss in ('E', 'B'):
-                        angles.append(_BB_ANGLE_SHEET)
-                    else:
-                        angles.append(_BB_ANGLE_THETA)
-                else:
-                    angles.append(_BB_ANGLE_THETA)
-            return angles
-        except Exception:
-            return default
+        # Bio.PDB.DSSP infers the format from the extension and rejects .ent
+        # (the ASTRAL/SCOP extension), so pass it explicitly.
+        suffix = Path(pdb_path).suffix.lower()
+        file_type = 'MMCIF' if suffix in ('.cif', '.mmcif') else 'PDB'
+
+        def run_dssp(path):
+            """DSSP on path; returns (dssp or None, exception, mkdssp stderr)."""
+            # Biopython passes mkdssp's stderr on as a warning. DSSP 4.x starts
+            # it with "does not seem to be an mmCIF file" for PDB input, which
+            # is noise when DSSP then succeeds but holds the real error when it
+            # fails, so record the warnings and only report them on failure.
+            recorded = []
+            try:
+                from Bio.PDB.DSSP import DSSP
+                with warnings.catch_warnings(record=True) as recorded:
+                    warnings.simplefilter('always')
+                    return DSSP(model, path, file_type=file_type), None, ''
+            except Exception as exc:
+                stderr = ' | '.join(
+                    line.strip() for w in recorded
+                    for line in str(w.message).splitlines() if line.strip())
+                return None, exc, stderr
+
+        dssp, exc, stderr = run_dssp(pdb_path)
+        if dssp is None and file_type == 'PDB':
+            # DSSP 4.0.x rejects PDB files without a CRYST1 record ("Expected
+            # record CRYST1 but found ATOM"); ASTRAL .ent files have none. Retry
+            # on a copy with a placeholder P 1 unit cell before the first atom.
+            # DSSP assigns secondary structure from coordinates only, so the
+            # placeholder cell does not affect the result.
+            patched = _pdb_copy_with_cryst1(pdb_path)
+            if patched is not None:
+                try:
+                    dssp, exc2, stderr2 = run_dssp(patched)
+                finally:
+                    os.remove(patched)
+                if dssp is None:
+                    exc, stderr = exc2, stderr2
+        if dssp is None:
+            detail = f"; mkdssp said: {stderr[:500]}" if stderr else ''
+            print(f"  WARNING: DSSP unavailable ({type(exc).__name__}: {exc}{detail}); "
+                  "treating every residue as coil for the backbone terms.")
+            return ['C'] * len(residue_seq_info)
+        classes = []
+        for chain_id, seq_num in residue_seq_info:
+            key = (chain_id, (' ', seq_num, ' '))
+            code = dssp[key][2] if key in dssp else '-'
+            classes.append(_DSSP_TO_SS.get(code, 'C'))
+        return classes
 
     # ── bead position helper ──────────────────────────────────────────────────
 
     @staticmethod
-    def _compute_bead_position(residue, atom_names: list[str]) -> np.ndarray:
-        """Return centroid (Å) of atom_names in residue, falling back to CA/N/C."""
-        coords = [residue[name].get_vector().get_array()
-                  for name in atom_names if name in residue]
+    def _compute_bead_position(residue, atoms: list) -> np.ndarray:
+        """Return the weighted centroid (Å) of a bead's atoms, falling back to CA/N/C.
+
+        ``atoms`` holds PDB atom names, or (name, weight) pairs for atoms that
+        Martini 3 splits between beads (the PHE ring). Missing atoms are
+        skipped; if none are present the bead sits on CA (then N, then C).
+        """
+        coords, weights = [], []
+        for entry in atoms:
+            name, weight = (entry, 1.0) if isinstance(entry, str) else entry
+            if name in residue:
+                coords.append(residue[name].get_vector().get_array())
+                weights.append(weight)
         if coords:
-            return np.mean(coords, axis=0)
+            return np.average(coords, axis=0, weights=weights)
         for fallback in ('CA', 'N', 'C'):
             if fallback in residue:
                 return residue[fallback].get_vector().get_array()
         raise KeyError(
             f"Residue {residue.resname} {residue.id} has no usable atoms "
-            f"(tried {atom_names} + CA/N/C fallbacks)"
+            f"(tried {atoms} + CA/N/C fallbacks)"
         )
 
     # ── system setup ──────────────────────────────────────────────────────────
@@ -291,18 +392,20 @@ class MartiniNonBondedForceModel:
 
         Steps:
           1. Extract residue heavy-atom positions via Biopython; compute bead
-             centroids for each bead definition in _RESIDUE_BEADS.
+             centroids for each bead definition in MARTINI_RESIDUES.
           2. Build protein-only numpy parameter arrays (sigma, epsilon, charge),
-             the (N, B_prot) indicator matrix, and the 1-2/1-3 exclusion mask.
+             the (N, B_prot) indicator matrix, the Martini 3 bonded topology
+             (with DSSP secondary structure), and the exclusion mask.
           3. Solvate: place W beads on a cubic grid (_build_solvent_box), remove
              clashes with protein beads.
           4. Add ions: neutralize net protein charge and add 0.15 M NaCl
              (_add_ions), replacing randomly selected water beads.
           5. Build OpenMM Topology (protein chain P, solvent chain S, ion chain I)
              with periodic box vectors set.
-          6. Build OpenMM System — protein particles, water particles, ion particles;
-             HarmonicBondForce and HarmonicAngleForce for protein bonds/angles;
-             LJ-12-6 and reaction-field Coulomb as CutoffPeriodic CustomNonbondedForces
+          6. Build OpenMM System — protein particles (Martini 3 masses, TRP
+             virtual sites), water particles, ion particles; bonds, constraints,
+             angles and dihedrals for the protein; shifted LJ-12-6 and
+             reaction-field Coulomb as CutoffPeriodic CustomNonbondedForces
              covering all particles; MonteCarloBarostat at 1 bar.
         """
         parser = PDBParser(QUIET=True)
@@ -315,20 +418,25 @@ class MartiniNonBondedForceModel:
         residue_bead_ranges: list[tuple[int, int]] = []
         bb_bead_indices: list[int] = []
         residue_seq_info: list[tuple[str, int]] = []  # (chain_id, seq_num) for gap detection
+        residue_sg_nm: list = []   # CYS SG position (nm) for disulfide detection, else None
 
         for chain in model_struct.get_chains():
             for res in chain:
                 raw = res.resname.strip()
                 resname = MODIFIED_RESIDUES_TO_STANDARD.get(raw, raw)
-                bead_defs = _RESIDUE_BEADS.get(resname)
-                if bead_defs is None:
+                res_topology = _RESIDUES.get(resname)
+                if res_topology is None:
                     continue  # HETATM, solvent, unknown residue — skip
+                bead_defs = res_topology['beads']
                 if 'CA' not in res:
                     continue  # no alpha carbon — BB bead position unreliable, skip
 
                 ri = len(residue_names)
                 residue_names.append(resname)
                 residue_seq_info.append((chain.id, res.id[1]))
+                residue_sg_nm.append(
+                    res['SG'].get_vector().get_array() / 10.0
+                    if resname == 'CYS' and 'SG' in res else None)
                 first_bead = len(beads_data)
 
                 for bead_type, bead_label, charge, atom_names in bead_defs:
@@ -351,13 +459,14 @@ class MartiniNonBondedForceModel:
         # When consecutive residues within the same chain are not sequence-
         # adjacent (missing loop in crystal structure), insert dummy GLY BB
         # beads at linearly interpolated positions to restore chain connectivity.
-        # Dummy beads: zero charge, BB LJ parameters → minimal energy contribution.
+        # Dummy beads: zero charge, GLY backbone type (SP1), no side chain.
         filled_beads_data:        list[dict]         = []
         filled_residue_names:     list[str]           = []
         filled_residue_bead_ranges: list[tuple[int, int]] = []
         filled_bb_bead_indices:   list[int]           = []
         filled_residue_seq_info:  list[tuple[str, int]] = []
         filled_is_dummy:          list[bool]          = []
+        filled_residue_sg_nm:     list                = []
         n_dummy = 0
 
         for ri in range(len(residue_names)):
@@ -374,7 +483,7 @@ class MartiniNonBondedForceModel:
                         first_bead = len(filled_beads_data)
                         filled_beads_data.append({
                             'residue_idx': new_ri,
-                            'bead_type':   'BB',
+                            'bead_type':   _DUMMY_BB_TYPE,
                             'bead_label':  'BB',
                             'charge':      0.0,
                             'pos_nm':      pos_a + t * (pos_b - pos_a),
@@ -384,6 +493,7 @@ class MartiniNonBondedForceModel:
                         filled_bb_bead_indices.append(first_bead)
                         filled_residue_bead_ranges.append((first_bead, first_bead + 1))
                         filled_is_dummy.append(True)
+                        filled_residue_sg_nm.append(None)
                         n_dummy += 1
 
             new_ri    = len(filled_residue_names)
@@ -398,6 +508,7 @@ class MartiniNonBondedForceModel:
             filled_bb_bead_indices.append(first_bead + (bb_bead_indices[ri] - lo))
             filled_residue_bead_ranges.append((first_bead, len(filled_beads_data)))
             filled_is_dummy.append(False)
+            filled_residue_sg_nm.append(residue_sg_nm[ri])
 
         if n_dummy:
             print(f"  Inserted {n_dummy} dummy GLY bead(s) to bridge backbone gaps")
@@ -407,6 +518,7 @@ class MartiniNonBondedForceModel:
         residue_bead_ranges = filled_residue_bead_ranges
         bb_bead_indices     = filled_bb_bead_indices
         residue_seq_info    = filled_residue_seq_info
+        residue_sg_nm       = filled_residue_sg_nm
 
         N      = len(residue_names)
         B_prot = len(beads_data)
@@ -427,22 +539,31 @@ class MartiniNonBondedForceModel:
         for b_idx, b in enumerate(beads_data):
             self._indicator[b['residue_idx'], b_idx] = 1.0
 
-        # Bond list (protein only)
-        bond_list: list[tuple[int, int]] = []
-        for ri in range(N):
-            lo_r, hi_r = residue_bead_ranges[ri]
-            bead_idxs = list(range(lo_r, hi_r))
-            for k in range(len(bead_idxs) - 1):
-                bond_list.append((bead_idxs[k], bead_idxs[k + 1]))
-        # BB–BB inter-residue bonds: same chain only. Intra-chain gaps are
-        # already bridged by dummy GLY above; inter-chain breaks are intentional.
-        for ri in range(N - 1):
-            if residue_seq_info[ri][0] == residue_seq_info[ri + 1][0]:
-                bond_list.append((bb_bead_indices[ri], bb_bead_indices[ri + 1]))
+        # ── Martini 3 bonded topology (protein only) ──────────────────────────
+        ss_classes = self._get_dssp_ss(model_struct, self.pdb_path, residue_seq_info)
+        topo = self._build_bonded_topology(
+            residue_names, residue_bead_ranges, bb_bead_indices,
+            residue_seq_info, ss_classes, beads_data,
+            residue_sg_nm=residue_sg_nm if self.disulfides else None,
+            is_dummy=filled_is_dummy,
+            elastic_network=self.elastic_network,
+        )
+        bond_list = topo['bonds']             # (i, j, r0_nm, k) harmonic
+        constraint_list = topo['constraints']  # (i, j, r0_nm)
+        n_helix = sum(c == 'H' for c in ss_classes)
+        n_sheet = sum(c == 'E' for c in ss_classes)
+        print(f"  Secondary structure: {n_helix} helix, {n_sheet} extended, "
+              f"{N - n_helix - n_sheet} coil/turn/bend residues")
+        print(f"  Elastic network: "
+              f"{topo['n_elastic'] if self.elastic_network else 'off'} BB–BB bonds; "
+              f"disulfides: "
+              f"{len(topo['disulfides']) if self.disulfides else 'off'}")
 
-        # 1-2 / 1-3 exclusion pairs
+        # Exclusions: 1-2 and 1-3 pairs over the bond + constraint graph, every
+        # intra-residue pair for ring residues (martini3001 [exclusions]), and
+        # the directly bonded pair of each sheet elastic bond.
         neighbors: dict[int, set[int]] = defaultdict(set)
-        for i, j in bond_list:
+        for i, j in topo['graph_edges']:
             neighbors[i].add(j)
             neighbors[j].add(i)
 
@@ -453,6 +574,7 @@ class MartiniNonBondedForceModel:
                 for n2 in list(neighbors[n1]):
                     if n2 != b:
                         exclude_set.add((min(b, n2), max(b, n2)))
+        exclude_set.update(topo['extra_exclusions'])
 
         excl_matrix = np.zeros((B_prot, B_prot), dtype=bool)
         for i, j in exclude_set:
@@ -495,7 +617,7 @@ class MartiniNonBondedForceModel:
             for b_idx in range(lo_r, hi_r):
                 openmm_atoms.append(
                     topology.addAtom(beads_data[b_idx]['bead_label'], carbon, res))
-        for i, j in bond_list:
+        for i, j, *_ in bond_list + constraint_list:
             topology.addBond(openmm_atoms[i], openmm_atoms[j])
 
         # Solvent chain (one residue per W bead)
@@ -534,8 +656,11 @@ class MartiniNonBondedForceModel:
         system = System()
         system.setDefaultPeriodicBoxVectors(bvx, bvy, bvz)
 
-        for _ in range(B_prot):
-            system.addParticle(_BEAD_MASS_DA * dalton)
+        # Martini 3 [atomtypes] masses (R 72, S 54, T 36 Da); virtual sites
+        # are massless.
+        for b in beads_data:
+            mass = 0.0 if b['is_vsite'] else _TYPE_MASS_DA[b['bead_type']]
+            system.addParticle(mass * dalton)
         for _ in range(n_water):
             system.addParticle(_WATER_MASS * dalton)
         for _ in range(n_na):
@@ -543,56 +668,75 @@ class MartiniNonBondedForceModel:
         for _ in range(n_cl):
             system.addParticle(_ION_MASS_CL * dalton)
 
-        # Harmonic bonds (protein beads only)
+        # Virtual sites (TRP SC3): centre of mass of the constructing beads.
+        # localPosition is zero, so the x/y direction weights only need to be
+        # well defined; they do not move the site.
+        for vs, parents in topo['vsites']:
+            masses = np.array([_TYPE_MASS_DA[beads_data[p]['bead_type']] for p in parents])
+            origin_w = (masses / masses.sum()).tolist()
+            x_w = [-1.0, 1.0] + [0.0] * (len(parents) - 2)
+            y_w = [-1.0, 0.0, 1.0] + [0.0] * (len(parents) - 3)
+            system.setVirtualSite(
+                vs, LocalCoordinatesSite(parents, origin_w, x_w, y_w, Vec3(0, 0, 0)))
+        self._vsite_mask = np.zeros(B_prot, dtype=bool)
+        for vs, _ in topo['vsites']:
+            self._vsite_mask[vs] = True
+
+        # Harmonic bonds and constraints (protein beads only)
         bond_force = HarmonicBondForce()
-        for i, j in bond_list:
-            li = beads_data[i]['bead_label']
-            lj = beads_data[j]['bead_label']
-            is_bb_bb = (li == 'BB' and lj == 'BB')
-            is_bb_sc = (li == 'BB') != (lj == 'BB')
-            if is_bb_bb:
-                k_b, r0 = _BB_BB_K, _BB_BB_R0
-            elif is_bb_sc:
-                k_b, r0 = _BB_SC_K, _BB_SC_R0
-            else:
-                k_b, r0 = _SC_SC_K, _SC_SC_R0
-            bond_force.addBond(i, j,
-                               r0 * nanometer,
+        for i, j, r0, k_b in bond_list:
+            bond_force.addBond(i, j, r0 * nanometer,
                                k_b * kilojoules_per_mole / nanometer**2)
         system.addForce(bond_force)
+        for i, j, r0 in constraint_list:
+            system.addConstraint(i, j, r0 * nanometer)
 
-        # Backbone angles: BB_{i-1}–BB_i–BB_{i+1}, same chain only.
-        # Per-residue equilibrium angles from DSSP (helix/sheet/coil); falls
-        # back to coil 127° for all if DSSP binary is unavailable.
-        bb_angles = self._get_dssp_angles(model_struct, self.pdb_path, residue_seq_info)
-        angle_force = HarmonicAngleForce()
-        for ri in range(1, N - 1):
-            if not (residue_seq_info[ri - 1][0]
-                    == residue_seq_info[ri][0]
-                    == residue_seq_info[ri + 1][0]):
-                continue
-            angle_force.addAngle(
-                bb_bead_indices[ri - 1],
-                bb_bead_indices[ri],
-                bb_bead_indices[ri + 1],
-                bb_angles[ri] * radian,
-                _BB_ANGLE_K * kilojoules_per_mole / radian**2,
-            )
-        system.addForce(angle_force)
+        # Angles. Restricted bending (GROMACS type 10) for coil/turn/bend/sheet
+        # backbone angles and helical PRO; cosine-harmonic (GROMACS type 2) for
+        # helical backbone angles and side-chain angles.
+        reb_force = CustomAngleForce("0.5*k*(cos(theta)-cos0)^2/sin(theta)^2")
+        cos_force = CustomAngleForce("0.5*k*(cos(theta)-cos0)^2")
+        for f in (reb_force, cos_force):
+            f.addPerAngleParameter('k')
+            f.addPerAngleParameter('cos0')
+        for i, j, k_idx, form, theta0_deg, k_a in topo['angles']:
+            target = reb_force if form == 'reb' else cos_force
+            target.addAngle(i, j, k_idx, [k_a, float(np.cos(np.radians(theta0_deg)))])
+        system.addForce(reb_force)
+        system.addForce(cos_force)
 
-        # LJ-12-6, CutoffPeriodic with explicit pairwise σ/ε from Martini 3 ITP.
-        # Each particle carries an integer type index; σ_ij and ε_ij are looked
-        # up from Discrete2DFunction tables rather than using Lorentz-Berthelot.
+        # Proper backbone dihedrals in helices (GROMACS type 1).
+        torsion_force = PeriodicTorsionForce()
+        for a, b, c, d, phi0_deg, k_t, n in topo['dihedrals']:
+            torsion_force.addTorsion(a, b, c, d, n, np.radians(phi0_deg), k_t)
+        system.addForce(torsion_force)
+
+        # Harmonic impropers that keep the TYR/TRP rings flat (GROMACS type 2).
+        improper_force = CustomTorsionForce(
+            "0.5*k*dxi^2; dxi = min(dt, 2*pi - dt); dt = abs(theta - xi0); pi = 3.141592653589793"
+        )
+        improper_force.addPerTorsionParameter('k')
+        improper_force.addPerTorsionParameter('xi0')
+        for a, b, c, d, xi0_deg, k_i in topo['impropers']:
+            improper_force.addTorsion(a, b, c, d, [k_i, float(np.radians(xi0_deg))])
+        system.addForce(improper_force)
+
+        # LJ-12-6, CutoffPeriodic with explicit pairwise σ/ε from Martini 3 ITP,
+        # potential-shifted to zero at the cutoff (GROMACS Potential-shift).
+        # Each particle carries an integer type index; σ_ij, ε_ij and the shift
+        # are looked up from Discrete2DFunction tables (no combining rule).
         # OpenMM stores Discrete2DFunction as f(x,y) = values[x + xsize*y].
         n_types = _PAIR_SIGMA.shape[0]
         sig_flat = _PAIR_SIGMA.T.flatten().tolist()   # column-major → f(x,y)=values[x+n*y]
         eps_flat = _PAIR_EPS.T.flatten().tolist()
+        shift_flat = (_LJ_REP_SHIFT + _LJ_ATT_SHIFT).T.flatten().tolist()
         lj = CustomNonbondedForce(
             "4*eps_tab(itype1,itype2)*((sig_tab(itype1,itype2)/r)^12"
-            " - (sig_tab(itype1,itype2)/r)^6);"
+            " - (sig_tab(itype1,itype2)/r)^6) - shift_tab(itype1,itype2);"
         )
         lj.addTabulatedFunction('sig_tab', Discrete2DFunction(n_types, n_types, sig_flat))
         lj.addTabulatedFunction('eps_tab', Discrete2DFunction(n_types, n_types, eps_flat))
+        lj.addTabulatedFunction('shift_tab', Discrete2DFunction(n_types, n_types, shift_flat))
         lj.addPerParticleParameter('itype')
         lj.setNonbondedMethod(CustomNonbondedForce.CutoffPeriodic)
         lj.setCutoffDistance(_SOLVENT_CUTOFF_NM * nanometer)
@@ -608,7 +752,7 @@ class MartiniNonBondedForceModel:
 
         # Add all particles to force objects
         w_idx  = float(_BEAD_TYPE_INDEX['W'])
-        ion_idx = float(_BEAD_TYPE_INDEX['ION'])
+        ion_idx = float(_BEAD_TYPE_INDEX['TQ5'])   # Na⁺ and Cl⁻ are both TQ5
         for b_idx in range(B_prot):
             lj.addParticle([float(self._bead_type_idx[b_idx])])
             es.addParticle([self._bead_charges[b_idx]])
@@ -638,7 +782,231 @@ class MartiniNonBondedForceModel:
         charged = int(np.count_nonzero(self._bead_charges))
         print(f"Martini CG system: {N} residues, {B_prot} protein beads "
               f"+ {n_water} W + {n_na} Na⁺ + {n_cl} Cl⁻ = {B_total} total; "
-              f"{len(bond_list)} bonds, {charged} charged protein beads")
+              f"{len(bond_list)} bonds, {len(constraint_list)} constraints, "
+              f"{len(topo['angles'])} angles, "
+              f"{len(topo['dihedrals']) + len(topo['impropers'])} dihedrals, "
+              f"{len(topo['vsites'])} virtual sites, {charged} charged protein beads")
+
+    # ── bonded topology ───────────────────────────────────────────────────────
+
+    @staticmethod
+    def _build_bonded_topology(
+        residue_names: list[str],
+        residue_bead_ranges: list[tuple[int, int]],
+        bb_bead_indices: list[int],
+        residue_seq_info: list[tuple[str, int]],
+        ss_classes: list[str],
+        beads_data: list[dict],
+        residue_sg_nm: Optional[list] = None,
+        is_dummy: Optional[list[bool]] = None,
+        elastic_network: bool = False,
+    ) -> dict:
+        """Build the Martini 3 (martini3001) bonded terms for the protein.
+
+        Side-chain terms come from each residue's entry in MARTINI_RESIDUES.
+        Backbone terms depend on the Martini secondary-structure class of each
+        residue (15-links_M3.ff):
+
+          BB–BB          harmonic 0.350 nm / k 4000, or a constraint when
+                         either residue is helical (0.310 nm both, 0.330 one)
+          BB–BB–BB       each residue proposes its class's (form, θ0, k); the
+                         lowest k wins, then the lowest θ0; a helical PRO at
+                         the middle overrides
+          BB×4 dihedral  φ0 −120°, k 400, n 1 where all four are helical
+          sheet elastic  BB(i)–BB(i+2), BB(i)–BB(i+3) bonds inside every run
+                         of four consecutive extended residues
+
+        Backbone terms only connect residues in the same chain. Sets
+        ``is_vsite`` on every entry of ``beads_data``.
+
+        Optional martinize2 extras:
+
+          disulfides     if ``residue_sg_nm`` is given (CYS SG positions in nm,
+                         None for other residues), a 0.24 nm SC1–SC1
+                         constraint for every CYS pair with SG–SG within
+                         0.216 nm; the pair is excluded from nonbonded forces
+          elastic        if ``elastic_network``, BB–BB bonds (k 700, r0 = input
+                         distance) for BB pairs within 0.9 nm that are more than
+                         3 residues apart in the residue graph (sequence plus
+                         disulfide links) and in the same connected molecule;
+                         dummy gap beads (``is_dummy``) are skipped
+
+        Returns a dict with lists ``bonds`` (i, j, r0, k), ``constraints``
+        (i, j, r0), ``angles`` (i, j, k, form, θ0_deg, k), ``dihedrals``
+        (a, b, c, d, φ0_deg, k, n), ``impropers`` (a, b, c, d, ξ0_deg, k),
+        ``vsites`` (site, [parents]), ``graph_edges`` (bonded pairs used for
+        1-2/1-3 exclusions), ``extra_exclusions`` (pairs excluded directly),
+        ``disulfides`` (residue index pairs) and ``n_elastic`` (bond count).
+        """
+        bonds: list[tuple] = []
+        constraints: list[tuple] = []
+        angles: list[tuple] = []
+        dihedrals: list[tuple] = []
+        impropers: list[tuple] = []
+        vsites: list[tuple] = []
+        graph_edges: list[tuple[int, int]] = []
+        extra_exclusions: set[tuple[int, int]] = set()
+
+        for b in beads_data:
+            b['is_vsite'] = False
+
+        # Side-chain terms, per residue.
+        for ri, resname in enumerate(residue_names):
+            lo, hi = residue_bead_ranges[ri]
+            labels = {beads_data[b]['bead_label']: b for b in range(lo, hi)}
+            if len(labels) == 1:
+                continue   # GLY or dummy gap bead: backbone only
+            rt = _RESIDUES[resname]
+            for a, b, r0, k in rt.get('bonds', []):
+                i, j = labels[a], labels[b]
+                if k is None:
+                    constraints.append((i, j, r0))
+                else:
+                    bonds.append((i, j, r0, k))
+                graph_edges.append((i, j))
+            for a, b, c, theta0, k in rt.get('angles', []):
+                angles.append((labels[a], labels[b], labels[c], 'cos', theta0, k))
+            for a, b, c, d, xi0, k in rt.get('dihedrals', []):
+                impropers.append((labels[a], labels[b], labels[c], labels[d], xi0, k))
+            for site, parents in rt.get('vsites', {}).items():
+                vsites.append((labels[site], [labels[p] for p in parents]))
+                beads_data[labels[site]]['is_vsite'] = True
+            if rt.get('exclude_all'):
+                idx = sorted(labels.values())
+                for x in range(len(idx)):
+                    for y in range(x + 1, len(idx)):
+                        extra_exclusions.add((idx[x], idx[y]))
+
+        # Backbone terms, along runs of same-chain residues.
+        n_res = len(residue_names)
+        chain = [c for c, _ in residue_seq_info]
+        bb = bb_bead_indices
+        is_pro = [r == 'PRO' for r in residue_names]
+
+        def same_chain(start: int, length: int) -> bool:
+            return (start + length <= n_res
+                    and all(chain[start + k] == chain[start] for k in range(length)))
+
+        for ri in range(n_res - 1):
+            if not same_chain(ri, 2):
+                continue
+            hi_a, hi_b = ss_classes[ri] == 'H', ss_classes[ri + 1] == 'H'
+            if hi_a and hi_b:
+                constraints.append((bb[ri], bb[ri + 1], _BB_BB_HELIX_R0))
+            elif hi_a or hi_b:
+                constraints.append((bb[ri], bb[ri + 1], _BB_BB_HELIX_MIX_R0))
+            else:
+                bonds.append((bb[ri], bb[ri + 1], _BB_BB_R0, _BB_BB_K))
+            graph_edges.append((bb[ri], bb[ri + 1]))
+
+        for ri in range(n_res - 2):
+            if not same_chain(ri, 3):
+                continue
+            candidates = [
+                _BBB_ANGLES[ss_classes[r]]['PRO' if is_pro[r] else 'default']
+                for r in (ri, ri + 1, ri + 2)
+            ]
+            form, theta0, k = min(candidates, key=lambda c: (c[2], c[1]))
+            if is_pro[ri + 1] and ss_classes[ri + 1] == 'H':
+                form, theta0, k = _BBB_HELIX_PRO_MIDDLE
+            angles.append((bb[ri], bb[ri + 1], bb[ri + 2], form, theta0, k))
+
+        phi0, k_dih, n_dih = _BB_HELIX_DIHEDRAL
+        sheet_pairs: dict[tuple[int, int], tuple[float, float]] = {}
+        for ri in range(n_res - 3):
+            if not same_chain(ri, 4):
+                continue
+            window = ss_classes[ri:ri + 4]
+            if all(c == 'H' for c in window):
+                dihedrals.append((bb[ri], bb[ri + 1], bb[ri + 2], bb[ri + 3],
+                                  phi0, k_dih, n_dih))
+            if all(c == 'E' for c in window):
+                for a, b in ((ri, ri + 2), (ri + 1, ri + 3), (ri, ri + 3)):
+                    sheet_pairs[(bb[a], bb[b])] = _BB_SHEET_ELASTIC[b - a]
+        for (i, j), (r0, k) in sorted(sheet_pairs.items()):
+            bonds.append((i, j, r0, k))
+            extra_exclusions.add((min(i, j), max(i, j)))
+
+        # Disulfide bridges: SG–SG within the cutoff, at most one per CYS
+        # (closest partner first).
+        disulfides: list[tuple[int, int]] = []
+        if residue_sg_nm is not None:
+            cys = [ri for ri, sg in enumerate(residue_sg_nm) if sg is not None]
+            candidates = []
+            for x in range(len(cys)):
+                for y in range(x + 1, len(cys)):
+                    d = float(np.linalg.norm(residue_sg_nm[cys[x]] - residue_sg_nm[cys[y]]))
+                    if d <= _DISULFIDE_SG_CUTOFF_NM:
+                        candidates.append((d, cys[x], cys[y]))
+            used: set[int] = set()
+            for _, ra, rb in sorted(candidates):
+                if ra in used or rb in used:
+                    continue
+                used.update((ra, rb))
+                disulfides.append((ra, rb))
+                sc_a = residue_bead_ranges[ra][0] + 1   # CYS SC1 follows BB
+                sc_b = residue_bead_ranges[rb][0] + 1
+                constraints.append((sc_a, sc_b, _DISULFIDE_R0_NM))
+                extra_exclusions.add((min(sc_a, sc_b), max(sc_a, sc_b)))
+
+        # Elastic network over BB beads (martinize2 -elastic defaults).
+        n_elastic = 0
+        if elastic_network:
+            # Residue graph: sequence neighbours in a chain plus disulfides.
+            res_adj: list[set[int]] = [set() for _ in range(n_res)]
+            for ri in range(n_res - 1):
+                if same_chain(ri, 2):
+                    res_adj[ri].add(ri + 1)
+                    res_adj[ri + 1].add(ri)
+            for ra, rb in disulfides:
+                res_adj[ra].add(rb)
+                res_adj[rb].add(ra)
+            # Connected molecules, and residues within res_min_dist hops.
+            molecule = [-1] * n_res
+            for start in range(n_res):
+                if molecule[start] >= 0:
+                    continue
+                molecule[start] = start
+                stack = [start]
+                while stack:
+                    u = stack.pop()
+                    for v in res_adj[u]:
+                        if molecule[v] < 0:
+                            molecule[v] = start
+                            stack.append(v)
+            near: list[set[int]] = []
+            for start in range(n_res):
+                seen = {start}
+                frontier = {start}
+                for _ in range(_EN_RES_MIN_DIST):
+                    frontier = {v for u in frontier for v in res_adj[u]} - seen
+                    seen |= frontier
+                near.append(seen)
+
+            dummy = is_dummy or [False] * n_res
+            real = [ri for ri in range(n_res) if not dummy[ri]]
+            bb_pos = np.array([beads_data[bb[ri]]['pos_nm'] for ri in real])
+            diff = bb_pos[:, np.newaxis, :] - bb_pos[np.newaxis, :, :]
+            dist = np.sqrt((diff ** 2).sum(axis=2))
+            for x in range(len(real)):
+                for y in range(x + 1, len(real)):
+                    ra, rb = real[x], real[y]
+                    d = dist[x, y]
+                    if not (_EN_LOWER_NM <= d <= _EN_UPPER_NM):
+                        continue
+                    if molecule[ra] != molecule[rb] or rb in near[ra]:
+                        continue
+                    bonds.append((bb[ra], bb[rb], round(float(d), 5), _EN_FORCE_K))
+                    n_elastic += 1
+                    if _EN_EXCLUDE_PAIRS:
+                        extra_exclusions.add((min(bb[ra], bb[rb]), max(bb[ra], bb[rb])))
+
+        return {
+            'bonds': bonds, 'constraints': constraints, 'angles': angles,
+            'dihedrals': dihedrals, 'impropers': impropers, 'vsites': vsites,
+            'graph_edges': graph_edges, 'extra_exclusions': extra_exclusions,
+            'disulfides': disulfides, 'n_elastic': n_elastic,
+        }
 
     # ── solvation helpers ─────────────────────────────────────────────────────
 
@@ -718,8 +1086,8 @@ class MartiniNonBondedForceModel:
         Neutralization ions are placed first to bring the system to zero net
         charge, then NaCl pairs are added to reach the target concentration.
         Ion positions are chosen by randomly sampling water bead slots (seed=42
-        for reproducibility). His residues with charge +0.5 are rounded to the
-        nearest integer when determining neutralization count.
+        for reproducibility). The net charge is rounded to the nearest integer
+        when determining neutralization count.
 
         Args:
             water_pos: W bead positions in box frame (nm).
@@ -806,6 +1174,8 @@ class MartiniNonBondedForceModel:
         bvs = self.topology.getPeriodicBoxVectors()
         if bvs is not None:
             self.simulation.context.setPeriodicBoxVectors(*bvs)
+        # Place virtual sites (TRP SC3) from their constructing beads.
+        self.simulation.context.computeVirtualSites()
 
     def _resolve_bead_clashes(self, min_sep_nm: float = 0.20) -> int:
         """Push apart protein bead pairs closer than min_sep_nm.
@@ -814,7 +1184,8 @@ class MartiniNonBondedForceModel:
         by sidechain beads falling back to CA (landing on top of the BB bead),
         by dummy GLY beads interpolated into a crowded region, or by unusual
         crystallographic geometry. Only protein beads are checked — solvent is
-        on a regular grid and cannot produce coincident pairs.
+        on a regular grid and cannot produce coincident pairs. Virtual sites
+        are skipped: OpenMM recomputes them from their constructing beads.
 
         Returns the number of pairs resolved.
         """
@@ -832,12 +1203,17 @@ class MartiniNonBondedForceModel:
         pos = full_pos[:B_prot].copy()
         rng = np.random.default_rng(99)
         n_fixed = 0
+        vsite = getattr(self, '_vsite_mask', np.zeros(B_prot, dtype=bool))
 
         for i in range(B_prot):
+            if vsite[i]:
+                continue
             diffs = pos[i + 1:] - pos[i]
             dists = np.linalg.norm(diffs, axis=1)
             for ci in np.where(dists < min_sep_nm)[0]:
                 j = i + 1 + ci
+                if vsite[j]:
+                    continue
                 dist = dists[ci]
                 if dist > 1e-10:
                     direction = diffs[ci] / dist
@@ -851,6 +1227,7 @@ class MartiniNonBondedForceModel:
             full_pos[:B_prot] = pos
             self.positions = [Vec3(*p) * nanometer for p in full_pos]
             self.simulation.context.setPositions(self.positions)
+            self.simulation.context.computeVirtualSites()
 
         return n_fixed
 
@@ -1236,13 +1613,17 @@ class MartiniNonBondedForceModel:
         # as an explicit ε interaction matrix, not via combining rules, so the
         # pair table is the force field. _bead_type_idx is protein-bead length
         # (built alongside _bead_sigmas in setup_system), matching this usage.
+        # Potential shift as in the simulation: the r⁻¹² and r⁻⁶ terms are each
+        # offset to zero at the cutoff, so repulsive stays ≥ 0, attractive ≤ 0,
+        # and their sum is the shifted LJ energy OpenMM integrates.
         ti      = self._bead_type_idx
-        sig_ij  = _PAIR_SIGMA[ti[:, np.newaxis], ti[np.newaxis, :]]
-        eps_ij  = _PAIR_EPS[ti[:, np.newaxis], ti[np.newaxis, :]]
+        pair_ix = (ti[:, np.newaxis], ti[np.newaxis, :])
+        sig_ij  = _PAIR_SIGMA[pair_ix]
+        eps_ij  = _PAIR_EPS[pair_ix]
         sr6     = (sig_ij / r_safe) ** 6
-        lj_rep_b = np.where(cutoff_mask,  4.0 * eps_ij * sr6 * sr6, 0.0)
-        lj_att_b = np.where(cutoff_mask, -4.0 * eps_ij * sr6,       0.0)
-        del sr6, sig_ij, eps_ij
+        lj_rep_b = np.where(cutoff_mask,  4.0 * eps_ij * sr6 * sr6 - _LJ_REP_SHIFT[pair_ix], 0.0)
+        lj_att_b = np.where(cutoff_mask, -4.0 * eps_ij * sr6       - _LJ_ATT_SHIFT[pair_ix], 0.0)
+        del sr6, sig_ij, eps_ij, pair_ix
 
         # ── Coulomb with reaction-field correction ────────────────────────────
         # Matches the OpenMM CustomNonbondedForce expression exactly:
@@ -1312,7 +1693,7 @@ class MartiniNonBondedForceModel:
         Args:
             npt_steps: NPT equilibration steps (default 25 000 = 250 ps).
             nvt_steps: NVT equilibration steps (default 25 000 = 250 ps).
-            production_steps: Production steps (default 250 000 = 5 ns at 20 fs/step).
+            production_steps: Production steps (default 100 000 = 2 ns at 20 fs/step).
             energy_calc_interval: Steps between energy-snapshot frames.
             return_simulated_pdb: If True, append a BB-bead PDB stream as the
                 last element of the returned list.

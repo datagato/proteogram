@@ -1,5 +1,5 @@
 from proteogram.v2 import ProteogramV2
-from proteogram.v2.proteogram import save_raw_energies
+from proteogram.v2.proteogram import martini_production_steps, save_raw_energies
 import gc
 import glob
 import os
@@ -49,6 +49,20 @@ if __name__ == '__main__':
                         choices=['martini', 'atomistic'],
                         default=None,
                         help="MD method (overrides config.yml cg_method).")
+    parser.add_argument('--no_elastic_network',
+                        action='store_true',
+                        help="Martini only: leave out the backbone elastic "
+                             "network (on by default; see "
+                             "MARTINI_USE_ELASTIC_NETWORK in constants.py). "
+                             "Disulfide bridges are unaffected.")
+    parser.add_argument('--production_ns',
+                        type=float,
+                        default=2.0,
+                        help="Martini only: production MD length in ns, a "
+                             "multiple of 0.1 (20 fs steps, an energy frame "
+                             "every 0.1 ns). Default: 2 (100,000 steps; the "
+                             "energy maps plateau by about 2 ns). Use 5 to "
+                             "reproduce images made before this default.")
     parser.add_argument('--overwrite',
                         action='store_true',
                         help="Recreate / overwrite Proteograms.")    
@@ -94,6 +108,10 @@ if __name__ == '__main__':
                              "rescaled (rescale_energy_channels.py) without "
                              "rerunning MD. Images are unchanged.")
     args = parser.parse_args()
+    try:
+        martini_production_steps(args.production_ns)
+    except ValueError as e:
+        parser.error(str(e))
 
     start = time()
 
@@ -127,8 +145,14 @@ if __name__ == '__main__':
         cg_method = None if args.cg_method == 'atomistic' else args.cg_method
     else:
         cg_method = config.get('cg_method', None) or None
+    elastic_network = False if args.no_elastic_network else None
     print(f'Limit file: {limit_file}\nStructures: {structures_dir}\n'
           f'Output: {proteograms_output_dir}\nMD: {cg_method or "atomistic"}')
+    if cg_method == 'martini':
+        print(f'Production: {args.production_ns:g} ns')
+        print('Elastic network: '
+              + ('off (--no_elastic_network)' if args.no_elastic_network
+                 else 'default (constants.MARTINI_USE_ELASTIC_NETWORK)'))
 
     # Only create proteograms for these structures in the input limit file
     limit_to_these_structs = []
@@ -224,7 +248,9 @@ if __name__ == '__main__':
                                       sequence_len_lower_cutoff=args.sequence_len_lower_cutoff,
                                       sequence_len_upper_cutoff=args.sequence_len_upper_cutoff,
                                       use_gpu=use_gpu,
-                                      cg_method=cg_method)
+                                      cg_method=cg_method,
+                                      elastic_network=elastic_network,
+                                      production_ns=args.production_ns)
             
             # Skip chains that don't meet the sequence length cutoffs
             if not proteogram.is_valid_chain():

@@ -1,6 +1,6 @@
-# Coarse-Grained Molecular Dynamics Simulation Methodology: Martini 3-Inspired Multi-Bead Model
+# Coarse-Grained Molecular Dynamics Simulation Methodology: Martini 3 Multi-Bead Model
 
-This document describes the Martini 3-inspired coarse-grained (CG) pipeline for calculating pairwise residue-residue interaction energies from molecular dynamics simulations using OpenMM. It is a companion to the atomistic methodology document and covers the scientific basis, force-field parameterisation, explicit solvent treatment, simulation pipeline, and usage of the `MartiniNonBondedForceModel` class.
+This document describes the Martini 3 coarse-grained (CG) pipeline for calculating pairwise residue-residue interaction energies from molecular dynamics simulations using OpenMM. It is a companion to the atomistic methodology document and covers the scientific basis, force-field parameterisation, explicit solvent treatment, simulation pipeline, and usage of the `MartiniNonBondedForceModel` class.
 
 ## Table of Contents
 
@@ -40,14 +40,15 @@ This document describes the Martini 3-inspired coarse-grained (CG) pipeline for 
 
 ## Overview
 
-The Martini pipeline computes the same **pairwise residue-residue interaction energies** as the atomistic pipeline — Van der Waals (attractive and repulsive) and electrostatic (attractive and repulsive) — using a multi-bead CG representation inspired by the Martini 3 force field [1].
+The Martini pipeline computes the same **pairwise residue-residue interaction energies** as the atomistic pipeline — Van der Waals (attractive and repulsive) and electrostatic (attractive and repulsive) — using the Martini 3 force field [1] with the protein topology that martinize2 generates for it (the `martini3001` force field in vermouth [4]).
 
-Each residue is represented by **1–4 beads** depending on sidechain complexity. Bead positions are computed as centroids of the corresponding heavy atoms in the input PDB file. Compared to the atomistic model, this model:
+Each residue is represented by **1–6 beads** depending on sidechain complexity. Bead positions are computed as centroids of the heavy atoms that Martini 3 maps to each bead. Compared to the atomistic model, this model:
 
-- Encodes sidechain geometry explicitly through multiple beads per residue
-- Uses distinct bead types with physically meaningful LJ parameters from Martini 3
+- Encodes sidechain geometry explicitly through multiple beads per residue, with rigid ring residues
+- Gives every bead its Martini 3 particle type, with LJ parameters taken directly from the Martini 3 interaction matrix
+- Uses secondary-structure-dependent backbone bonds, angles and dihedrals assigned with DSSP
 - Simulates **explicit CG water** (W beads, each representing ~4 H₂O molecules) and **NaCl ions**
-- Applies **reaction-field electrostatics** with proper solvent screening at the periodic boundary
+- Applies **reaction-field electrostatics** and potential-shifted LJ with the standard Martini 3 run settings
 
 The `MartiniNonBondedForceModel` class implements an identical `run_full_pipeline()` interface to `AtomisticNonBondedForceModel`, returning the same five output matrices. `ProteogramV2` selects between models via the `cg_method` argument (`'martini'` or `None` for atomistic).
 
@@ -57,8 +58,8 @@ The `MartiniNonBondedForceModel` class implements an identical `run_full_pipelin
 
 | Property | Atomistic | Martini |
 |---|---|---|
-| Beads/atoms per residue | ~10 heavy + H | 1–4 |
-| Sidechain geometry | Full | Coarse (1–3 SC beads) |
+| Beads/atoms per residue | ~10 heavy + H | 1–6 |
+| Sidechain geometry | Full | Coarse (0–5 SC beads) |
 | Solvent | Explicit TIP3P water | Explicit CG W beads |
 | Electrostatics | PME (full long-range) | Reaction-field, 1.1 nm cutoff |
 | Timestep | 2 fs | 10 fs (eq) / 20 fs (prod) |
@@ -68,7 +69,7 @@ Martini provides a faster alternative to the atomistic model while retaining exp
 
 - **Faster than atomistic**: the system has ~5–10× fewer particles than all-atom + TIP3P, and the 10–20 fs timestep (vs. 2 fs) further reduces wall time.
 - **Explicit solvent with periodic boundaries**: solvates the protein in a periodic CG water box and equilibrates the box volume via NPT before production, providing realistic dielectric screening.
-- **Chemically distinct sidechain beads**: bead types (apolar C, polar N, charged Q, aromatic TC) encode sidechain chemical identity more explicitly than a single epsilon value.
+- **Chemically distinct sidechain beads**: Martini 3 particle types (apolar C, intermediate N, polar P, charged Q, in regular, small and tiny sizes) encode sidechain chemical identity more explicitly than a single epsilon value.
 
 ---
 
@@ -76,66 +77,69 @@ Martini provides a faster alternative to the atomistic model while retaining exp
 
 ### Multi-Bead Residue Mapping
 
-Each residue contributes one **backbone (BB)** bead placed at the centroid of `N, CA, C, O` backbone atoms, plus 0–3 **sidechain (SC)** beads at sidechain atom centroids. If an expected atom is missing from the PDB, the code falls back to the Cα position automatically.
+Each residue contributes one **backbone (BB)** bead placed at the centroid of `N, CA, C, O` backbone atoms, plus 0–5 **sidechain (SC)** beads. Each SC bead sits at the centroid of the atoms that the martini3001 mapping files assign to it; in PHE, ring atoms shared between two beads contribute to both with fractional weights. If an expected atom is missing from the PDB, the bead falls back to the Cα position automatically.
 
 | Residue(s) | Beads | Labels |
 |---|---|---|
 | GLY | 1 | BB |
 | ALA, VAL, LEU, ILE, PRO, MET, CYS | 2 | BB, SC1 |
 | SER, THR, ASN, GLN, ASP, GLU | 2 | BB, SC1 |
-| LYS, ARG, HIS, PHE, TYR | 3 | BB, SC1, SC2 |
-| TRP | 4 | BB, SC1, SC2, SC3 |
+| LYS, ARG | 3 | BB, SC1, SC2 |
+| HIS, PHE | 4 | BB, SC1–SC3 (ring triangle) |
+| TYR | 5 | BB, SC1–SC4 (ring) |
+| TRP | 6 | BB, SC1–SC5 (ring; SC3 is a virtual site) |
 
-The BB bead is always the first bead within a residue. This ordering is used throughout the aggregation pipeline.
+The BB bead is always the first bead within a residue. This ordering is used throughout the aggregation pipeline. The full bead table is in [Appendix B](#appendix-b-residue-bead-definitions).
 
 ---
 
 ### Bead Types and LJ Parameters
 
-Six protein bead types encode chemical identity through different LJ well depths and radii. Each maps to a representative Martini 3 particle type; the σ and ε below are the corresponding self-interaction (diagonal) entries of the `[nonbond_params]` section of `martini_v3.0.0.itp` [1], mirrored in `MARTINI_BEAD_TYPE_PARAMS`:
+Every bead carries its actual Martini 3 particle type, as assigned by martini3001 (`05-aminoacids.ff`). The model uses 22 protein types plus water (W) and the ion type (TQ5):
 
-| Bead type | ITP type | Residues / role | σ (nm) | ε (kJ/mol) |
-|---|---|---|---|---|
-| BB | P2 | All backbone beads | 0.47 | 4.06 |
-| C | C3 | Apolar regular sidechain bead (MET SC1) | 0.47 | 3.39 |
-| SC | SC3 | Aliphatic / larger apolar and linker sidechain beads (VAL, LEU, ILE, PRO, PHE, TYR, TRP, LYS linker) | 0.41 | 2.35 |
-| N | N2 | Polar sidechains (SER, THR, ASN, GLN; ARG linker) | 0.47 | 3.52 |
-| Q | Q4 | Charged sidechains (ASP, GLU, LYS, ARG) | 0.47 | 5.95 |
-| TC | TC3 | Tiny apolar / small aromatic subring beads (ALA, CYS, HIS ring, TRP ring) | 0.34 | 1.51 |
-
-Three additional bead types are used for explicit solvent and ions (not included in the residue-level energy maps). Their σ/ε are likewise the ITP self-interaction values:
-
-| Bead type | ITP type | Role | σ (nm) | ε (kJ/mol) | Mass (Da) |
-|---|---|---|---|---|---|
-| W | W | CG water (~4 H₂O per bead) | 0.47 | 4.65 | 72.0 |
-| ION_NA | TQ5 | Na⁺ | 0.354 | 1.18 | 22.99 |
-| ION_CL | TQ5 | Cl⁻ | 0.354 | 1.18 | 35.45 |
-
-> **Notes.** Na⁺ and Cl⁻ share the same Martini 3 TQ5 particle type (they differ only in charge and mass). The single per-type values in these tables are the diagonal of the `MARTINI_PAIR_EPS_KJ` / `MARTINI_PAIR_SIGMA_NM` matrix; all cross-type interactions come from the full 8×8 table, not from combining these diagonal values. Note that W and ion parameters here are reference values only — solvent and ion beads drive the dynamics but are excluded from the residue-level energy maps.
+| Role | Martini 3 types |
+|---|---|
+| Backbone | P2 (most residues), SP1 (GLY), SP2 (ALA, VAL), SP2a (PRO) |
+| Apolar side chains | TC3 (ALA), TC6 (CYS), SC3 (VAL, PRO, LYS/ARG linker), SC2 (LEU, ILE), C6 (MET) |
+| Polar side chains | TP1 (SER), SP1 (THR), SP5 (ASN), P5 (GLN) |
+| Charged side chains | SQ5n (ASP), Q5n (GLU), SQ4p (LYS), SQ3p (ARG) |
+| Ring beads | TC4, TN6d, TN5a (HIS); SC4, TC5 (PHE); TC4, TC5, TN6 (TYR); TC4, TN6d, TC5 (TRP) |
+| Solvent and ions | W (water), TQ5 (Na⁺ and Cl⁻) |
 
 Pairwise parameters are **not** derived from combining rules. Martini 3 defines nonbonded interaction strengths as an explicit per-type-pair matrix — the `[nonbond_params]` section of `martini_v3.0.0.itp` [1] — rather than reconstructing $\sigma_{ij}, \epsilon_{ij}$ from single-bead values. Accordingly, both the LJ force in the OpenMM simulation and the post-hoc bead-level energy maps look $\sigma_{ij}$ and $\epsilon_{ij}$ up directly from a symmetric pair table indexed by bead type:
 
 $$\sigma_{ij} = \Sigma[\text{type}_i, \text{type}_j], \qquad \epsilon_{ij} = \mathrm{E}[\text{type}_i, \text{type}_j]$$
 
-where $\Sigma$ (`MARTINI_PAIR_SIGMA_NM`) and $\mathrm{E}$ (`MARTINI_PAIR_EPS_KJ`) are the 8×8 tables in `proteogram/common/constants.py`. In OpenMM these are supplied as `Discrete2DFunction` tabulated functions; in the numpy energy calculation the same tables are indexed by each bead's integer type. This guarantees the residue-level energy maps are scored under the *identical* potential that produced the trajectory.
+where $\Sigma$ (`MARTINI_PAIR_SIGMA_NM`) and $\mathrm{E}$ (`MARTINI_PAIR_EPS_KJ`) are the 24×24 tables in `proteogram/common/constants.py`, generated from the ITP by `scripts/v2/extract_martini3_pair_table.py`. In OpenMM these are supplied as `Discrete2DFunction` tabulated functions; in the numpy energy calculation the same tables are indexed by each bead's integer type. This guarantees the residue-level energy maps are scored under the *identical* potential that produced the trajectory.
 
-Lorentz-Berthelot combining rules ($\sigma_{ij} = (\sigma_i + \sigma_j)/2$, $\epsilon_{ij} = \sqrt{\epsilon_i \epsilon_j}$) are deliberately avoided: for key Martini 3 bead pairs the LB estimate deviates from the tabulated $\epsilon_{ij}$ by up to ~9 kJ/mol, so an LB-reconstructed map would score the dynamics under a measurably different and less accurate force field. The single per-type σ/ε values in the tables above are nominal reference values (and set the W–W grid spacing); the actual pairwise interactions come from the explicit matrix.
+Some self-interaction values, for reference (the diagonal of the tables):
 
-Protein beads all have a uniform mass of **72 Da**, the approximate mass of an average amino acid fragment at this level of coarse-graining.
+| Type | Role | σ (nm) | ε (kJ/mol) | Mass (Da) |
+|---|---|---|---|---|
+| P2 | Backbone | 0.47 | 4.06 | 72 |
+| SC2 | LEU/ILE side chain | 0.41 | 2.35 | 54 |
+| TP1 | SER side chain | 0.34 | 2.28 | 36 |
+| Q5n | GLU side chain | 0.47 | 5.70 | 72 |
+| W | CG water (~4 H₂O per bead) | 0.47 | 4.65 | 72 |
+| TQ5 | Na⁺ / Cl⁻ | 0.354 | 1.18 | 36 / 35.453 |
+
+**Masses** follow Martini 3 bead size: regular beads 72 Da, small (S) beads 54 Da, tiny (T) beads 36 Da. Na⁺ uses the TQ5 default mass (36 Da) and Cl⁻ the explicit 35.453 Da of `martini_v3.0.0_ions_v1.itp`. The TRP SC3 virtual site is massless.
+
+> **Note.** Solvent and ion beads drive the dynamics but are excluded from the residue-level energy maps. The W self-σ also sets the water grid spacing (see [Water Bead Placement](#water-bead-placement)).
 
 ---
 
 ### Bead Charges
 
-Only explicitly ionised sidechains carry charge. All backbone beads have charge 0. The charge assignments follow Martini 3 conventions:
+Only ionised sidechains carry charge. All backbone beads have charge 0 (termini are not charged in this model). The charge assignments follow martini3001:
 
 | Residue | Charged bead | Charge (e) | Basis |
 |---|---|---|---|
-| ASP | SC1 (Q type) | −1.0 | Deprotonated at pH 7 |
-| GLU | SC1 (Q type) | −1.0 | Deprotonated at pH 7 |
-| LYS | SC2 (Q type) | +1.0 | Fully protonated at pH 7 |
-| ARG | SC2 (Q type) | +1.0 | Fully protonated at pH 7 |
-| HIS | SC2 (TC type) | +0.5 | ~30% protonated at pH 7 (pKa ≈ 6.5) |
+| ASP | SC1 (SQ5n) | −1.0 | Deprotonated at pH 7 |
+| GLU | SC1 (Q5n) | −1.0 | Deprotonated at pH 7 |
+| LYS | SC2 (SQ4p) | +1.0 | Fully protonated at pH 7 |
+| ARG | SC2 (SQ3p) | +1.0 | Fully protonated at pH 7 |
+| HIS | — | 0.0 | Neutral tautomer (martini3001 default HIS) |
 | All others | All beads | 0.0 | Neutral at pH 7 |
 
 ---
@@ -156,89 +160,108 @@ The solvent participates fully in the dynamics (driving realistic thermal fluctu
 
 ### Bonded Interactions
 
-#### Backbone bonds (BB–BB, inter-residue)
+All bonded parameters come from martinize2's martini3001 force field [4]: side-chain terms from `05-aminoacids.ff`, backbone terms from `15-links_M3.ff`. The per-residue values are in `MARTINI_RESIDUES` in `proteogram/common/constants.py`.
 
-$$U_{\text{bond}}(r) = \frac{1}{2} k_{bb} (r - r_0)^2$$
+#### Secondary structure
 
-| Parameter | Value |
-|---|---|
-| Force constant $k_{bb}$ | 3800 kJ/(mol·nm²) |
-| Equilibrium length $r_0$ | 0.35 nm |
+Backbone terms depend on each residue's secondary structure, assigned by DSSP (`Bio.PDB.DSSP`, which needs the `mkdssp` binary) and mapped to Martini classes as martinize2 does: H/G/I → helix (H), E/B → extended (E), T → turn, S → bend, anything else → coil. If DSSP is unavailable, every residue is treated as coil and a warning is printed. Both Docker images install `mkdssp` (Debian package `dssp`); outside Docker, install it yourself (e.g. `apt install dssp` or `conda install -c conda-forge dssp`). DSSP 4.0.x rejects PDB files without a `CRYST1` record, which ASTRAL `.ent` files lack; the model then retries on a temporary copy with a placeholder P 1 unit cell, which does not change the assignment (DSSP uses only the coordinates). If DSSP still fails, the warning includes mkdssp's own error message.
 
-#### Backbone–sidechain bonds (BB–SC1, intra-residue)
+#### Side-chain bonds and constraints
 
-$$U_{\text{bond}}(r) = \frac{1}{2} k_{bs} (r - r_0)^2$$
+$$U_{\text{bond}}(r) = \frac{1}{2} k_b (r - r_0)^2$$
 
-| Parameter | Value |
-|---|---|
-| Force constant $k_{bs}$ | 3800 kJ/(mol·nm²) |
-| Equilibrium length $r_0$ | 0.27 nm |
+BB–SC and SC–SC bonds have residue-specific lengths (0.27–0.47 nm) and force constants (2500–7500 kJ/(mol·nm²)), for example LEU BB–SC1 0.363 nm / 7500, GLN 0.400 nm / 5000, MET 0.40 nm / 2500. Stiff bonds are **constraints**, as in the default (non-`FLEXIBLE`) martini3001 topology: BB–SC1 of ALA, VAL, ILE and THR, and every ring bond of HIS, PHE, TYR and TRP.
 
-#### Sidechain–sidechain bonds (SC–SC, intra-residue)
+#### Backbone bonds (BB–BB)
 
-$$U_{\text{bond}}(r) = \frac{1}{2} k_{ss} (r - r_0)^2$$
+| Residues | Term | $r_0$ (nm) | $k_b$ (kJ/(mol·nm²)) |
+|---|---|---|---|
+| Neither helical | Harmonic bond | 0.350 | 4000 |
+| Both helical | Constraint | 0.310 | — |
+| One helical | Constraint | 0.330 | — |
 
-| Parameter | Value |
-|---|---|
-| Force constant $k_{ss}$ | 2500 kJ/(mol·nm²) |
-| Equilibrium length $r_0$ | 0.27 nm |
+Extended regions get short elastic bonds inside every run of four consecutive E residues: BB(i)–BB(i+2) and BB(i+1)–BB(i+3) at 0.640 nm, and BB(i)–BB(i+3) at 0.970 nm, all with k = 2500 kJ/(mol·nm²).
 
-#### Backbone angles (BB–BB–BB)
+#### Angles
 
-$$U_{\text{angle}}(\theta) = \frac{1}{2} k_\theta (\theta - \theta_0)^2$$
+Two angle forms are used [5]:
 
-| Parameter | Value |
-|---|---|
-| Force constant $k_\theta$ | 40 kJ/(mol·rad²) |
-| Equilibrium angle $\theta_0$ | 127° (2.217 rad) |
+$$U_{\text{ReB}}(\theta) = \frac{1}{2} k_\theta \frac{(\cos\theta - \cos\theta_0)^2}{\sin^2\theta} \qquad U_{\cos}(\theta) = \frac{1}{2} k_\theta (\cos\theta - \cos\theta_0)^2$$
 
-127° is a standard Martini backbone angle for a generic / random-coil protein chain.
+Restricted bending (ReB, GROMACS angle type 10) keeps backbone angles away from 180°. Cosine-harmonic (GROMACS type 2) is used for helical backbone angles and all side-chain angles.
 
-No torsion (dihedral) terms are included — a simplification relative to full Martini 3, acceptable for the proteogram application where the structural signal is the frame-averaged energy pattern rather than accurate free energies of specific conformations.
+| BB–BB–BB class | Form | $\theta_0$ | $k_\theta$ (kJ/mol), non-PRO / PRO |
+|---|---|---|---|
+| Coil | ReB | 127° | 20 / 25 |
+| Bend | ReB | 130° | 20 / 25 |
+| Turn | ReB | 100° | 20 / 25 |
+| Extended | ReB | 134° | 25 / 25 |
+| Helix | cos (non-PRO), ReB 98° (PRO) | 96° | 700 / 100 |
+
+Each of the three residues of an angle proposes its class's parameters; the lowest force constant wins, then the lowest angle. A helical PRO at the middle of an angle always takes the helical-PRO parameters. In effect, the stiff helix angle applies only where all three residues are helical.
+
+Side-chain angles: BB–SC1–SC2 at 180°, k = 25 for LYS and ARG; BB–SC1–ring angles at 120° (TRP BB–SC1–SC4 at 130°), k = 50 (HIS, PHE) or 60 (TYR, TRP).
+
+#### Dihedrals and virtual site
+
+- **Helix dihedrals**: BB–BB–BB–BB proper dihedrals where all four residues are helical, $U = k(1 + \cos(\phi - \phi_0))$ with $\phi_0 = -120°$, k = 400 kJ/mol, multiplicity 1.
+- **Ring impropers**: one harmonic improper each for TYR (k = 50) and TRP (k = 100), at 180°, which stops the four-bead rings folding along their diagonal.
+- **TRP virtual site**: SC3 sits at the centre of mass of SC1, SC2, SC4 and SC5 (an OpenMM `LocalCoordinatesSite`); it is massless but interacts through LJ like any other bead.
+
+#### Elastic network and disulfide bridges
+
+Both follow martinize2's defaults and are on by default; turn them off with `MartiniNonBondedForceModel(..., elastic_network=False, disulfides=False)` or with `MARTINI_USE_ELASTIC_NETWORK` / `MARTINI_USE_DISULFIDES` in `constants.py`. For proteogram generation, `create_v2_proteograms.py --no_elastic_network` (or `EN=0` with `create_proteograms_batch.sh`) leaves out the elastic network; `ProteogramV2(..., elastic_network=False)` does the same from Python.
+
+- **Elastic network** (martinize2 `-elastic`, `-ef 700 -el 0 -eu 0.9 -ea 0`): a harmonic bond, k = 700 kJ/(mol·nm²), between every pair of BB beads within 0.9 nm of each other in the input structure, with $r_0$ set to that input distance. Residues up to 3 apart in the residue graph (sequence neighbours plus disulfide links) get no elastic bond (martini3001 `res_min_dist 3`), bonds stay within one connected molecule (`-eunit molecule`), and dummy gap beads get none. The network holds the tertiary structure near the input fold for the whole run.
+- **Disulfide bridges** (martinize2 `-cys auto`): two CYS are bridged when their SG atoms are within 0.216 nm, martinize2's distance-based S–S bond guess (1.2 × the 0.18 nm S van der Waals radius). Each bridge is a 0.24 nm constraint between the two CYS SC1 beads (`15-links_M3.ff`).
+
+> **Exclusions differ by design.** martini3001 writes both as GROMACS bond/constraint type 1, which with `nrexcl = 1` also removes the bonded pair from LJ and Coulomb. This model follows that for disulfides: at 0.24 nm the TC6–TC6 LJ repulsion is about 400 kJ/mol and would dominate the repulsive map. For elastic bonds the BB–BB pair is **kept** in the nonbonded forces and the energy maps, because these are exactly the native backbone contacts the maps should show; set `MARTINI_EN_EXCLUDE_PAIRS = True` to follow martini3001 exactly.
 
 ---
 
 ### Van der Waals (Lennard-Jones) Interactions
 
-$$U_{LJ}(r) = 4\epsilon_{ij} \left[ \left(\frac{\sigma_{ij}}{r}\right)^{12} - \left(\frac{\sigma_{ij}}{r}\right)^{6} \right]$$
+$$U_{LJ}(r) = 4\epsilon_{ij} \left[ \left(\frac{\sigma_{ij}}{r}\right)^{12} - \left(\frac{\sigma_{ij}}{r}\right)^{6} \right] - U_{\text{shift},ij}, \qquad U_{\text{shift},ij} = 4\epsilon_{ij} \left[ \left(\frac{\sigma_{ij}}{r_c}\right)^{12} - \left(\frac{\sigma_{ij}}{r_c}\right)^{6} \right]$$
 
-Applied as `CutoffPeriodic` with a 1.1 nm cutoff, matching the standard Martini 3 LJ cutoff [1]. The cutoff is applied to both protein–protein and protein–solvent pairs; the latter drives realistic solvation dynamics.
+Applied as `CutoffPeriodic` with a 1.1 nm cutoff and potential-shifted to zero at the cutoff, matching the standard Martini 3 settings (GROMACS `vdw-modifier = Potential-shift`) [1]. The cutoff is applied to both protein–protein and protein–solvent pairs; the latter drives realistic solvation dynamics. The per-pair shifts are precomputed as `MARTINI_PAIR_LJ_REP_SHIFT_KJ` and `MARTINI_PAIR_LJ_ATT_SHIFT_KJ`.
 
 #### Separated energy terms
 
+The r⁻¹² and r⁻⁶ terms are shifted separately, so each goes to zero at the cutoff and their sum is the shifted LJ energy:
+
 | Component | Formula | Sign | Physical meaning |
 |---|---|---|---|
-| **Repulsive** | $4\epsilon_{ij}(\sigma_{ij}/r)^{12}$ | + | Excluded volume / steric clash |
-| **Attractive** | $-4\epsilon_{ij}(\sigma_{ij}/r)^{6}$ | − | Dispersion / hydrophobic contact |
+| **Repulsive** | $4\epsilon_{ij}[(\sigma_{ij}/r)^{12} - (\sigma_{ij}/r_c)^{12}]$ | + | Excluded volume / steric clash |
+| **Attractive** | $-4\epsilon_{ij}[(\sigma_{ij}/r)^{6} - (\sigma_{ij}/r_c)^{6}]$ | − | Dispersion / hydrophobic contact |
 
 ---
 
 ### Electrostatic Interactions: Reaction-Field Coulomb
 
-Standard Martini 3 uses **reaction-field (RF) electrostatics** [2] rather than bare Coulomb or PME. The RF formula models the dielectric response of the medium beyond the cutoff $r_c$ as a uniform continuum with permittivity $\varepsilon_s$ (bulk water):
+Standard Martini 3 uses **reaction-field (RF) electrostatics** [2] rather than bare Coulomb or PME. The RF formula models the medium beyond the cutoff $r_c$ as a dielectric continuum with permittivity $\varepsilon_{rf}$; Martini 3 uses $\varepsilon_{rf} = \infty$ (GROMACS `epsilon_rf = 0`):
 
 $$U_{\text{RF}}(r) = \frac{k_e^* \cdot q_i q_j}{\varepsilon_r} \left( \frac{1}{r} + k_{\text{rf}} r^2 - c_{\text{rf}} \right), \quad r < r_c$$
 
 Where:
 - $k_e^* = 138.935456$ kJ·nm/(mol·e²) — vacuum Coulomb constant
-- $\varepsilon_r = 15$ — protein-interior relative permittivity (electronic polarizability screening)
-- $k_{\text{rf}} = \frac{\varepsilon_s - \varepsilon_r}{(2\varepsilon_s + \varepsilon_r) r_c^3}$ — RF correction curvature term
-- $c_{\text{rf}} = \frac{3\varepsilon_s}{(2\varepsilon_s + \varepsilon_r) r_c}$ — RF correction constant (ensures continuity at $r_c$)
+- $\varepsilon_r = 15$ — Martini's uniform relative permittivity, which screens every charge in the system
+- $k_{\text{rf}} = \frac{1}{2 r_c^3}$ — RF curvature term (the $\varepsilon_{rf} \to \infty$ limit of $\frac{\varepsilon_{rf} - \varepsilon_r}{(2\varepsilon_{rf} + \varepsilon_r) r_c^3}$)
+- $c_{\text{rf}} = \frac{3}{2 r_c}$ — RF constant, which makes $U_{\text{RF}}(r_c) = 0$
 
 #### Parameter values
 
 | Parameter | Value | Description |
 |---|---|---|
 | $r_c$ | 1.1 nm | LJ and RF cutoff |
-| $\varepsilon_r$ | 15 | Protein-interior permittivity |
-| $\varepsilon_s$ | 80 | Bulk water permittivity |
-| $k_{\text{rf}}$ | 0.2791 nm⁻³ | RF curvature coefficient |
-| $c_{\text{rf}}$ | 1.2468 nm⁻¹ | RF continuity constant |
+| $\varepsilon_r$ | 15 | Martini relative permittivity |
+| $\varepsilon_{rf}$ | ∞ | Reaction-field permittivity |
+| $k_{\text{rf}}$ | 0.3757 nm⁻³ | RF curvature coefficient |
+| $c_{\text{rf}}$ | 1.3636 nm⁻¹ | RF constant |
 | Effective $k_e$ | 138.935456 / 15 = 9.262 kJ·nm/(mol·e²) | Pre-screened Coulomb prefactor |
 
 The full expression used in the `CustomNonbondedForce` and in the numpy energy calculation is:
 
-$$U_{\text{RF}}(r) = 9.262 \cdot q_i q_j \left( \frac{1}{r} + 0.2791 \cdot r^2 - 1.2468 \right), \quad r < 1.1 \text{ nm}$$
+$$U_{\text{RF}}(r) = 9.262 \cdot q_i q_j \left( \frac{1}{r} + 0.3757 \cdot r^2 - 1.3636 \right), \quad r < 1.1 \text{ nm}$$
 
 The $k_{\text{rf}} r^2$ term grows without bound beyond the cutoff, so the 1.1 nm cutoff is applied strictly in both the OpenMM `CutoffPeriodic` force and in the numpy pairwise energy calculation during production snapshots.
 
@@ -253,7 +276,7 @@ The $k_{\text{rf}} r^2$ term grows without bound beyond the cutoff, so the 1.1 n
 
 ### Exclusions and Cutoff
 
-**Exclusions**: All intra-residue bead pairs are excluded from both LJ and Coulomb forces (backbone and sidechain beads within the same residue interact only through the bonded terms). Additionally, 1-2 and 1-3 backbone BB pairs across sequential residues are excluded.
+**Exclusions**: bead pairs separated by one or two bonds or constraints (1-2 and 1-3 pairs, within and between residues) are excluded from both LJ and Coulomb forces. For the ring residues HIS, PHE, TYR and TRP, every intra-residue pair is excluded, as in the martini3001 `[exclusions]` sections. The two ends of each sheet elastic bond and each disulfide bridge are also excluded from each other. Elastic-network pairs are not excluded (see [Elastic network and disulfide bridges](#elastic-network-and-disulfide-bridges)).
 
 **Cutoff**: `CutoffPeriodic` at 1.1 nm for both LJ and Coulomb. This is the standard Martini 3 non-bonded cutoff.
 
@@ -312,7 +335,7 @@ The selected W beads are replaced by ion particles; the remaining W beads stay i
 | Equilibration timestep | 10 fs | Conservative while system settles (NVT + NPT) |
 | Production timestep | 20 fs | Standard Martini 3 W-model timestep |
 | Integrator | Langevin Middle | 1 ps⁻¹ friction coefficient |
-| Protein bead mass | 72 Da | Uniform for all protein beads |
+| Protein bead mass | 72 / 54 / 36 Da | Martini 3 regular / small / tiny beads |
 | W bead mass | 72 Da | ~4 × 18 Da |
 | Box padding | 1.2 nm | Solvent buffer on each face |
 
@@ -369,9 +392,11 @@ After NPT equilibration, the converged box vectors are **propagated back** to th
 | Parameter | Value |
 |---|---|
 | Ensemble | NPT (barostat frequency = 25) |
-| Steps | 250,000 (5 ns at 20 fs/step) |
+| Steps | 100,000 (2 ns at 20 fs/step) by default |
 | Energy snapshot interval | 5,000 steps (100 ps) |
-| Frames collected | 50 |
+| Frames collected | 20 |
+
+The production length is set with `ProteogramV2(..., production_ns=...)`, `create_v2_proteograms.py --production_ns` or `PROD_NS=` in `create_proteograms_batch.sh`; it must be a multiple of 0.1 ns. The default was 5 ns (250,000 steps) until December 2026. In a convergence test on three domains (56–160 residues, two independent replicates each), the van der Waals image channels of a 2 ns run agreed with an independent 5 ns run as well as two 5 ns runs agree with each other (≈99% of that agreement; ≈97% at 1 ns), while the sparse electrostatic channels showed no consistent gain from longer runs. Use `--production_ns 5` to reproduce images made with the old default.
 
 At each snapshot, all bead positions are extracted and protein-only pairwise energies are computed in numpy (see [Energy Calculations](#energy-calculations)). Solvent and ion beads drive the dynamics but do not contribute to the output energy maps.
 
@@ -386,16 +411,16 @@ At each production snapshot, bead-level $B_{prot} \times B_{prot}$ interaction m
 #### LJ energy (protein beads only, upper triangle)
 
 $$U_{LJ,b_1 b_2} = \begin{cases}
-4\epsilon_{b_1 b_2}\left[\left(\frac{\sigma_{b_1 b_2}}{r_{b_1 b_2}}\right)^{12} - \left(\frac{\sigma_{b_1 b_2}}{r_{b_1 b_2}}\right)^{6}\right] & r < 1.1 \text{ nm, non-excluded} \\
+4\epsilon_{b_1 b_2}\left[\left(\frac{\sigma_{b_1 b_2}}{r_{b_1 b_2}}\right)^{12} - \left(\frac{\sigma_{b_1 b_2}}{r_{b_1 b_2}}\right)^{6}\right] - U_{\text{shift},b_1 b_2} & r < 1.1 \text{ nm, non-excluded} \\
 0 & \text{otherwise}
 \end{cases}$$
 
-Split into repulsive (positive $r^{-12}$ term) and attractive (negative $r^{-6}$ term) components. The per-pair parameters $\sigma_{b_1 b_2}$ and $\epsilon_{b_1 b_2}$ are read from the same explicit Martini 3 pair tables used by the OpenMM LJ force (see [Bead Types and LJ Parameters](#bead-types-and-lj-parameters)) — not recombined via Lorentz-Berthelot — so the map matches the sampled dynamics exactly.
+Split into repulsive (positive $r^{-12}$ term) and attractive (negative $r^{-6}$ term) components, each shifted to zero at the cutoff as in the simulation (see [Van der Waals Interactions](#van-der-waals-lennard-jones-interactions)). The per-pair parameters $\sigma_{b_1 b_2}$ and $\epsilon_{b_1 b_2}$ are read from the same explicit Martini 3 pair tables used by the OpenMM LJ force (see [Bead Types and LJ Parameters](#bead-types-and-lj-parameters)) — not recombined via Lorentz-Berthelot — so the map matches the sampled dynamics exactly.
 
 #### Reaction-field Coulomb (protein beads only, upper triangle)
 
 $$U_{\text{RF},b_1 b_2} = \begin{cases}
-9.262 \cdot q_{b_1} q_{b_2} \left(\frac{1}{r} + 0.2791 r^2 - 1.2468\right) & r < 1.1 \text{ nm, non-excluded} \\
+9.262 \cdot q_{b_1} q_{b_2} \left(\frac{1}{r} + 0.3757 r^2 - 1.3636\right) & r < 1.1 \text{ nm, non-excluded} \\
 0 & \text{otherwise}
 \end{cases}$$
 
@@ -445,8 +470,8 @@ The pipeline produces **5 N×N matrices** (where N = number of protein residues)
 
 | Matrix | Formula | Units |
 |---|---|---|
-| `vdw_energy_attractive` | $-4\epsilon_{ij}(\sigma_{ij}/r)^6$, summed over bead pairs | kJ/mol |
-| `vdw_energy_repulsive` | $4\epsilon_{ij}(\sigma_{ij}/r)^{12}$, summed over bead pairs | kJ/mol |
+| `vdw_energy_attractive` | $-4\epsilon_{ij}[(\sigma_{ij}/r)^6 - (\sigma_{ij}/r_c)^6]$, summed over bead pairs | kJ/mol |
+| `vdw_energy_repulsive` | $4\epsilon_{ij}[(\sigma_{ij}/r)^{12} - (\sigma_{ij}/r_c)^{12}]$, summed over bead pairs | kJ/mol |
 | `es_energy_attractive` | $U_{\text{RF}}$ when $q_{b_1}q_{b_2} < 0$, summed over bead pairs | kJ/mol |
 | `es_energy_repulsive` | $U_{\text{RF}}$ when $q_{b_1}q_{b_2} > 0$, summed over bead pairs | kJ/mol |
 | `dist_avg` | BB–BB bead distance | Å |
@@ -469,15 +494,15 @@ The pipeline produces **5 N×N matrices** (where N = number of protein residues)
 | Property | Atomistic | Martini |
 |---|---|---|
 | Class | `AtomisticNonBondedForceModel` | `MartiniNonBondedForceModel` |
-| Particles | All heavy + H + TIP3P water | 1–4 CG beads/residue + W + ions |
+| Particles | All heavy + H + TIP3P water | 1–6 CG beads/residue + W + ions |
 | Solvent | Explicit TIP3P | Explicit W beads (CG) |
 | Electrostatics | PME, long-range | Reaction-field, 1.1 nm cutoff |
-| Dielectric | RESP partial charges | ε_r=15 protein, ε_s=80 RF boundary |
+| Dielectric | RESP partial charges | ε_r=15 uniform, ε_rf=∞ RF boundary |
 | Charges | RESP (all atoms) | Ionised sidechains only (on SC bead) |
 | Timestep | 2 fs | 10 fs (eq) / 20 fs (prod) |
 | Equilibration | NVT (100 ps) + NPT (100 ps) | NVT (250 ps) + NPT (250 ps) |
-| Production | 1 ns (500,000 steps) | 5 ns (250,000 steps) |
-| Energy interval | 20 ps (50 frames) | 100 ps (50 frames) |
+| Production | 1 ns (500,000 steps) | 2 ns (100,000 steps) |
+| Energy interval | 20 ps (50 frames) | 100 ps (20 frames) |
 | Typical speedup | 1× baseline | 10–30× |
 | API / output | `run_full_pipeline()` → 5 matrices | identical |
 
@@ -500,8 +525,8 @@ model = MartiniNonBondedForceModel(
 vdw_att, vdw_rep, es_att, es_rep, dist_avg = model.run_full_pipeline(
     nvt_steps=25000,           # 250 ps NVT equilibration
     npt_steps=25000,           # 250 ps NPT equilibration
-    production_steps=250000,   # 5 ns production (at 20 fs/step)
-    energy_calc_interval=5000, # snapshot every 100 ps (50 frames)
+    production_steps=100000,   # 2 ns production (at 20 fs/step)
+    energy_calc_interval=5000, # snapshot every 100 ps (20 frames)
     debug=False,
 )
 
@@ -556,15 +581,19 @@ Martini energies are larger in absolute magnitude than atomistic energies on a p
 #### Setup summary printed by `setup_system()`
 
 ```
-  Solvation box: 7.40 × 7.10 × 7.20 nm  (378.4 nm³)
-  Placed 2431 W beads (89 removed for clashes with protein)
-  Net protein charge = -2  →  neutralization: 2 Na⁺, 0 Cl⁻
-  NaCl (0.15 M, 34 pairs): 36 Na⁺ total, 34 Cl⁻ total  [system net charge = 0]
-Martini CG system: 153 residues, 287 protein beads + 2431 W + 36 Na⁺ + 34 Cl⁻ = 2788 total; 286 bonds, 18 charged protein beads
+  Inserted 8 dummy GLY bead(s) to bridge backbone gaps
+  Secondary structure: <n> helix, <n> extended, <n> coil/turn/bend residues
+  Solvation box: 5.90 × 6.49 × 5.75 nm  (220.2 nm³)
+  Placed 1172 W beads (280 removed for clashes with protein)
+  Net protein charge = -5  →  neutralization: 5 Na⁺, 0 Cl⁻
+  NaCl (0.15 M, 20 pairs): 25 Na⁺ total, 20 Cl⁻ total  [system net charge = +0]
+Martini CG system: 168 residues, 378 protein beads + 1127 W + 25 Na⁺ + 20 Cl⁻ = 1550 total; ...
 ```
 
+If DSSP cannot run, a `WARNING: DSSP unavailable (...)` line replaces the secondary-structure line and every residue is treated as coil.
+
 Sanity checks:
-- System net charge should be 0 (or ±1 for rounding of His fractional charges)
+- System net charge should be 0
 - Box volume should grow with protein size
 - W bead count should be several times the protein bead count
 
@@ -572,47 +601,49 @@ Sanity checks:
 
 ### Appendix B: Residue Bead Definitions
 
-Full bead assignment table. Format: bead type / label / charge (e) / centroid atom names.
+Full bead assignment table, from martini3001 (`05-aminoacids.ff` and the `*.charmm36.map` mapping files). Format: Martini 3 type / charge (e) / centroid atom names. `×w` marks an atom shared between beads with weight w.
 
-| Residue | BB | SC1 | SC2 | SC3 |
-|---|---|---|---|---|
-| GLY | BB/0.0/N,CA,C,O | — | — | — |
-| ALA | BB/0.0/N,CA,C,O | C/SC1/0.0/CB | — | — |
-| VAL | BB/0.0/N,CA,C,O | C/SC1/0.0/CB,CG1,CG2 | — | — |
-| LEU | BB/0.0/N,CA,C,O | C/SC1/0.0/CB,CG,CD1,CD2 | — | — |
-| ILE | BB/0.0/N,CA,C,O | C/SC1/0.0/CB,CG1,CG2,CD1 | — | — |
-| PRO | BB/0.0/N,CA,C,O | C/SC1/0.0/CB,CG,CD | — | — |
-| MET | BB/0.0/N,CA,C,O | C/SC1/0.0/CB,CG,SD,CE | — | — |
-| CYS | BB/0.0/N,CA,C,O | C/SC1/0.0/CB,SG | — | — |
-| SER | BB/0.0/N,CA,C,O | N/SC1/0.0/CB,OG | — | — |
-| THR | BB/0.0/N,CA,C,O | N/SC1/0.0/CB,OG1,CG2 | — | — |
-| ASN | BB/0.0/N,CA,C,O | N/SC1/0.0/CB,CG,OD1,ND2 | — | — |
-| GLN | BB/0.0/N,CA,C,O | N/SC1/0.0/CB,CG,CD,OE1,NE2 | — | — |
-| ASP | BB/0.0/N,CA,C,O | Q/SC1/−1.0/CB,CG,OD1,OD2 | — | — |
-| GLU | BB/0.0/N,CA,C,O | Q/SC1/−1.0/CB,CG,CD,OE1,OE2 | — | — |
-| LYS | BB/0.0/N,CA,C,O | N/SC1/0.0/CB,CG,CD | Q/SC2/+1.0/CE,NZ | — |
-| ARG | BB/0.0/N,CA,C,O | N/SC1/0.0/CB,CG,CD | Q/SC2/+1.0/NE,CZ,NH1,NH2 | — |
-| HIS | BB/0.0/N,CA,C,O | TC/SC1/0.0/CB,CG | TC/SC2/+0.5/ND1,CD2,CE1,NE2 | — |
-| PHE | BB/0.0/N,CA,C,O | TC/SC1/0.0/CB,CG,CD1,CD2 | TC/SC2/0.0/CE1,CE2,CZ | — |
-| TYR | BB/0.0/N,CA,C,O | TC/SC1/0.0/CB,CG,CD1,CD2 | TC/SC2/0.0/CE1,CE2,CZ,OH | — |
-| TRP | BB/0.0/N,CA,C,O | TC/SC1/0.0/CB,CG,CD1,NE1 | TC/SC2/0.0/CD2,CE2,CZ2,CH2 | TC/SC3/0.0/CE3,CZ3 |
+| Residue | BB | SC1 | SC2 | SC3 | SC4 | SC5 |
+|---|---|---|---|---|---|---|
+| GLY | SP1/0/N,CA,C,O | — | — | — | — | — |
+| ALA | SP2/0/N,CA,C,O | TC3/0/CB | — | — | — | — |
+| CYS | P2/0/N,CA,C,O | TC6/0/CB,SG | — | — | — | — |
+| VAL | SP2/0/N,CA,C,O | SC3/0/CB,CG1,CG2 | — | — | — | — |
+| LEU | P2/0/N,CA,C,O | SC2/0/CB,CG,CD1,CD2 | — | — | — | — |
+| ILE | P2/0/N,CA,C,O | SC2/0/CB,CG1,CG2,CD1 | — | — | — | — |
+| MET | P2/0/N,CA,C,O | C6/0/CB,CG,SD,CE | — | — | — | — |
+| PRO | SP2a/0/N,CA,C,O | SC3/0/CB,CG,CD | — | — | — | — |
+| ASN | P2/0/N,CA,C,O | SP5/0/CB,CG,OD1,ND2 | — | — | — | — |
+| GLN | P2/0/N,CA,C,O | P5/0/CB,CG,CD,OE1,NE2 | — | — | — | — |
+| ASP | P2/0/N,CA,C,O | SQ5n/−1/CB,CG,OD1,OD2 | — | — | — | — |
+| GLU | P2/0/N,CA,C,O | Q5n/−1/CB,CG,CD,OE1,OE2 | — | — | — | — |
+| THR | P2/0/N,CA,C,O | SP1/0/CB,OG1,CG2 | — | — | — | — |
+| SER | P2/0/N,CA,C,O | TP1/0/CB,OG | — | — | — | — |
+| LYS | P2/0/N,CA,C,O | SC3/0/CB,CG,CD | SQ4p/+1/CE,NZ | — | — | — |
+| ARG | P2/0/N,CA,C,O | SC3/0/CB,CG,CD | SQ3p/+1/NE,CZ,NH1,NH2 | — | — | — |
+| HIS | P2/0/N,CA,C,O | TC4/0/CB,CG | TN6d/0/CD2,NE2 | TN5a/0/ND1,CE1 | — | — |
+| PHE | P2/0/N,CA,C,O | SC4/0/CB,CG,CD1×1/3,CD2×1/3 | TC5/0/CD1×2/3,CE1,CZ×1/2 | TC5/0/CZ×1/2,CD2×2/3,CE2 | — | — |
+| TYR | P2/0/N,CA,C,O | TC4/0/CB,CG | TC5/0/CD1,CE1 | TC5/0/CD2,CE2 | TN6/0/CZ,OH | — |
+| TRP | P2/0/N,CA,C,O | TC4/0/CB,CG | TN6d/0/CD1,NE1 | TC5/0/virtual site (centre of SC1, SC2, SC4, SC5) | TC5/0/CE3,CZ3 | TC5/0/CZ2,CH2 |
 
 ---
 
 ### Appendix C: Reaction-Field Parameter Derivation
 
-The RF parameters follow Tironi et al. [2]:
+The general RF parameters of Tironi et al. [2] are
 
-$$k_{\text{rf}} = \frac{\varepsilon_s - \varepsilon_r}{2\varepsilon_s + \varepsilon_r} \cdot \frac{1}{r_c^3} = \frac{80 - 15}{2 \times 80 + 15} \cdot \frac{1}{1.1^3} = \frac{65}{175} \cdot \frac{1}{1.331} \approx 0.2791 \text{ nm}^{-3}$$
+$$k_{\text{rf}} = \frac{\varepsilon_{rf} - \varepsilon_r}{2\varepsilon_{rf} + \varepsilon_r} \cdot \frac{1}{r_c^3}, \qquad c_{\text{rf}} = \frac{1}{r_c} + k_{\text{rf}} r_c^2$$
 
-$$c_{\text{rf}} = \frac{3\varepsilon_s}{2\varepsilon_s + \varepsilon_r} \cdot \frac{1}{r_c} = \frac{3 \times 80}{2 \times 80 + 15} \cdot \frac{1}{1.1} = \frac{240}{175} \cdot \frac{1}{1.1} \approx 1.2468 \text{ nm}^{-1}$$
+Martini 3 uses $\varepsilon_{rf} = \infty$, for which
+
+$$k_{\text{rf}} = \frac{1}{2 r_c^3} = \frac{1}{2 \times 1.1^3} \approx 0.3757 \text{ nm}^{-3}, \qquad c_{\text{rf}} = \frac{3}{2 r_c} = \frac{3}{2 \times 1.1} \approx 1.3636 \text{ nm}^{-1}$$
 
 These terms ensure that:
-1. The electrostatic potential is continuous at $r = r_c$
-2. The electrostatic force is continuous at $r = r_c$ (no abrupt truncation artefact)
-3. Long-range interactions ($r > r_c$) are approximated by the response of a dielectric continuum with $\varepsilon_s = 80$
+1. The electrostatic potential is zero at $r = r_c$ ($c_{\text{rf}}$ shifts it there)
+2. The electrostatic force is also zero at $r = r_c$, since $\varepsilon_{rf} = \infty$ makes the reaction-field term exactly cancel the Coulomb force at the cutoff
+3. Long-range interactions ($r > r_c$) are approximated by the response of a conducting continuum
 
-The $c_{\text{rf}}$ constant shifts the potential so that $U_{\text{RF}}(r_c) = 0$, preventing a discontinuous energy jump at the cutoff that would introduce systematic errors in the simulation.
+`MARTINI_EPS_RF` in `constants.py` can be set to a finite value; the general formulas above are then used.
 
 ---
 
@@ -620,17 +651,23 @@ The $c_{\text{rf}}$ constant shifts the potential so that $U_{\text{RF}}(r_c) = 
 
 #### What the Martini CG model captures
 
-- **Sidechain chemical identity**: distinct bead types (C, N, Q, TC) encode apolar, polar, charged, and aromatic character, providing chemically meaningful residue differentiation.
+- **Sidechain chemical identity**: each bead has its Martini 3 particle type, so apolar, polar, charged and aromatic character, and bead size, come from the same interaction matrix the force field was parameterised with.
 - **Salt bridges and electrostatic interactions**: charges placed on the correct sidechain bead give geometrically meaningful electrostatic interactions between charged pairs.
 - **Solvent screening via explicit water**: W beads provide realistic dielectric boundary conditions and drive protein conformational sampling through collisions, analogously to TIP3P in the atomistic model.
-- **Aromatic interactions**: TC bead types have smaller σ (0.38 nm vs. 0.47 nm) and lower ε (3.1 kJ/mol), partly encoding the reduced effective size of aromatic ring contacts.
-- **Chain geometry**: backbone bonds (0.35 nm), BB-SC bonds (0.27 nm), and the 127° backbone angle maintain realistic protein topology.
+- **Ring geometry**: HIS, PHE, TYR and TRP are rigid multi-bead rings held by constraints, impropers and (TRP) a virtual site.
+- **Local secondary structure**: DSSP-dependent backbone bonds, angles, helix dihedrals and sheet elastic bonds keep helices and strands close to their input geometry.
+- **Tertiary structure**: the BB elastic network and disulfide constraints hold the fold near the input structure.
 
 #### What the Martini CG model does not capture
 
-- **Dihedral terms**: the implementation omits backbone and sidechain torsion potentials present in full Martini 3. Secondary structure propensity is therefore weaker than the full force field.
-- **Specific hydrogen bonding**: no explicit H-bond terms. Polar interactions are represented only through N-bead LJ parameters.
-- **Desolvation penalties beyond LJ**: the cost of burying charged residues is partially captured through explicit water competition but not through an explicit transfer free energy term.
+The model follows martinize2's default martini3001 topology, with these differences:
+
+- **Uncharged termini**: martinize2 charges the N- and C-terminal backbone beads by default; here they stay neutral P2/SP1/SP2 beads.
+- **No Gō model or side-chain "scFix" corrections**: the elastic network is used instead of GoMartini, and the optional martinize2 `-scfix` side-chain angle/dihedral corrections are not added.
+- **Elastic-network pairs keep their nonbonded interactions**: martini3001 would exclude them (see above).
+- **Exclusions**: martini3001 proteins use `nrexcl = 1` (only directly bonded pairs). This model also excludes 1-3 pairs, which removes BB(i)–BB(i+2) and similar pairs from the nonbonded forces and the energy maps.
+- **Secondary structure needs DSSP**: without `mkdssp` installed, every residue is treated as coil.
+- **Specific hydrogen bonding**: no explicit H-bond terms. Polar interactions are represented only through the LJ parameters of the polar bead types.
 - **Side-chain conformational detail**: SC bead centroids cannot represent rotamer diversity; packing interactions are averaged into a single centroid position per bead.
 
 #### Why these limitations are acceptable for proteograms
@@ -658,3 +695,5 @@ Both changes trade a modest amount of speed for a more conservative, widely-vali
 1. Souza, P. C. T., et al. (2021). "Martini 3: a general purpose force field for coarse-grained molecular dynamics". *Nature Methods*. 18(4): 382–388.
 2. Tironi, I. G., et al. (1995). "A generalized reaction field method for molecular dynamics simulations". *The Journal of Chemical Physics*. 102(13): 5451–5459.
 3. Eastman, P., et al. (2023). "OpenMM 8: Molecular Dynamics Simulation with Machine Learning Potentials". *Journal of Physical Chemistry B*. 128(1): 109-116.
+4. Kroon, P. C., et al. "Martinize2 and Vermouth: Unified Framework for Topology Generation". *eLife*. 12: RP90627. Force-field files: https://github.com/marrink-lab/vermouth-martinize/tree/master/vermouth/data/force_fields/martini3001
+5. Bulacu, M., et al. (2013). "Improved Angle Potentials for Coarse-Grained Molecular Dynamics Simulations". *Journal of Chemical Theory and Computation*. 9(8): 3282–3292.

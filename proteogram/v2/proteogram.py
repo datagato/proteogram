@@ -33,6 +33,28 @@ from ..common.constants import HYDROPHOBICITY_LIST, RESIDUE_LIST, MODIFIED_RESID
 from .atomistic_nonbonded_forces import AtomisticNonBondedForceModel
 from .martini_nonbonded_forces import MartiniNonBondedForceModel
 
+# Martini production MD: 20 fs/step, one energy frame every 5000 steps (0.1 ns).
+MARTINI_DEFAULT_PRODUCTION_NS = 2.0
+MARTINI_ENERGY_INTERVAL_STEPS = MartiniNonBondedForceModel.DEFAULT_ENERGY_INTERVAL
+
+
+def martini_production_steps(production_ns):
+    """Convert a Martini production length in ns to integration steps.
+
+    Steps are 20 fs and energy frames are taken every 0.1 ns, so the length
+    must be a positive multiple of 0.1 ns (2 ns -> 100,000 steps, 20 frames).
+
+    Raises:
+        ValueError: if production_ns is not a positive multiple of 0.1.
+    """
+    fs = MartiniNonBondedForceModel.DEFAULT_PRODUCTION_TIMESTEP
+    frame_ns = MARTINI_ENERGY_INTERVAL_STEPS * fs * 1e-6
+    n_frames = round(production_ns / frame_ns)
+    if n_frames < 1 or abs(n_frames * frame_ns - production_ns) > 1e-9:
+        raise ValueError(f'production_ns must be a positive multiple of '
+                         f'{frame_ns:g} ns, got {production_ns}')
+    return n_frames * MARTINI_ENERGY_INTERVAL_STEPS
+
 
 # Ignore PDB construction warnings
 warnings.filterwarnings("ignore", category=PDBConstructionWarning)
@@ -292,7 +314,9 @@ class ProteogramV2:
                  sequence_len_upper_cutoff=1e9,
                  use_gpu=False,
                  cg_method=None,
-                 sidechain_completeness_cutoff=0.5):
+                 sidechain_completeness_cutoff=0.5,
+                 elastic_network=None,
+                 production_ns=MARTINI_DEFAULT_PRODUCTION_NS):
         """Initialize the ProteogramV2 instance.
 
         Args:
@@ -306,12 +330,19 @@ class ProteogramV2:
                 for valid chains. Defaults to 1e9.
             use_gpu (bool, optional): Whether to use GPU acceleration. Defaults to False.
             cg_method (str | None, optional): Coarse-grained MD method to use.
-                'martini' — Martini 3-inspired multi-bead model.
+                'martini' — Martini 3 multi-bead model.
                 None      — full atomistic simulation (default).
             sidechain_completeness_cutoff (float, optional): Minimum fraction of
                 non-GLY residues that must have a CB atom. Structures below this
                 threshold (e.g. CA-only or backbone-only PDBs) are rejected by
                 is_valid_chain. Defaults to 0.5.
+            elastic_network (bool | None, optional): Martini only. Whether to
+                add the backbone elastic network. None uses
+                MARTINI_USE_ELASTIC_NETWORK from constants.py (on by default).
+            production_ns (float, optional): Martini only. Production MD length
+                in ns, at 20 fs/step with an energy frame every 0.1 ns, so it
+                must be a positive multiple of 0.1. Defaults to 2 ns (100,000
+                steps); the energy maps plateau by about 2 ns.
 
         Raises:
             KeyError: If the specified chain_id is not found in the PDB file.
@@ -319,6 +350,8 @@ class ProteogramV2:
         """
         self.pdb_path = pdb_path
         self.output_dir = output_dir
+        self.elastic_network = elastic_network
+        self.martini_production_steps = martini_production_steps(production_ns)
         parser = PDBParser()
         self.structure = parser.get_structure("protein_id", self.pdb_path)
         self.model = self.structure[0]
@@ -420,17 +453,21 @@ class ProteogramV2:
         method = self.cg_method if cg_method == 'use_instance' else cg_method
 
         if method == 'martini':
+            martini_kwargs = {}
+            if self.elastic_network is not None:
+                martini_kwargs['elastic_network'] = self.elastic_network
             model = MartiniNonBondedForceModel(
                 pdb_path=self.pdb_path,
                 output_dir=self.output_dir,
                 temperature=310.15,
                 use_gpu=self.use_gpu,
+                **martini_kwargs,
             )
             pipeline_result = model.run_full_pipeline(
                 nvt_steps=25000,          # 250 ps NVT equilibration
                 npt_steps=25000,          # 250 ps NPT equilibration (box volume)
-                production_steps=250000,  # 5 ns production
-                energy_calc_interval=5000,
+                production_steps=self.martini_production_steps,
+                energy_calc_interval=MARTINI_ENERGY_INTERVAL_STEPS,  # 0.1 ns
                 return_simulated_pdb=return_simulated_pdb,
                 debug=debug,
             )
