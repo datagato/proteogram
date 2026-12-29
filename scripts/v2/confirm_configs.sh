@@ -10,12 +10,10 @@
 # The comparison table (also written to train_logs/confirm_configs.tsv) gives,
 # per configuration, the mean +- s.d. over seeds of validation remote
 # superfamily capped P@10 at each run's kept epoch, pooled over all remote
-# queries (the selection metric) and averaged per superfamily. Choose the
-# highest pooled mean; when two are within about one s.d., prefer the one with
-# the smaller s.d. (The kept epoch within each run is still chosen by the
+# queries and averaged per superfamily (the selection metric). Choose the
+# highest per superfamily mean; when two are within about one s.d., prefer the one with
+# the smaller s.d. (The kept epoch within each run is also chosen by the
 # trainer's early stopping, --early_stop_metric remote_superfamily.)
-# TODO: add a pooled early-stopping option to the trainer so the kept epoch is
-# chosen by the same (pooled) metric as the configuration; needs retraining.
 #
 # Every candidate is trained with ImageNet weights (resize500) and without
 # (resize500-scratch), so pretraining is compared like any other setting; the
@@ -90,21 +88,21 @@ for c in configs:
 out = pd.DataFrame(rows).reindex(columns=[
     'config', 'pretrained', 'n_done', 'seeds', 'val_rsf_mean', 'val_rsf_sd',
     'val_rsf_pooled_mean', 'val_rsf_pooled_sd', 'epoch_mean', 'note'])
-out = out.sort_values('val_rsf_pooled_mean', ascending=False, na_position='last')
+out = out.sort_values('val_rsf_mean', ascending=False, na_position='last')
 out.drop(columns='note').to_csv(os.path.join(log_dir, 'confirm_configs.tsv'), sep='\t', index=False, float_format='%.4f')
 
-print('\nValidation remote superfamily capped P@10, mean +- s.d. over seeds (selection metric: pooled)')
-print(f'{"config":{W}s} {"pretr":>5s} {"seeds":>5s} {"pooled":>17s} {"per-SF":>17s} {"epochs":>6s}')
+print('\nValidation remote superfamily capped P@10, mean +- s.d. over seeds (selection metric: per-SF)')
+print(f'{"config":{W}s} {"pretr":>5s} {"seeds":>5s} {"per-SF":>17s} {"pooled":>17s} {"epochs":>6s}')
 for _, r in out.iterrows():
     if not r.n_done:
         print(f'{r.config:{W}s} {r.pretrained:>5s} {0:>5d}   (no finished seeds: {r.note})')
         continue
     sd = lambda v: f'{v:.4f}' if pd.notna(v) else '  -   '
-    print(f'{r.config:{W}s} {r.pretrained:>5s} {int(r.n_done):>5d} {r.val_rsf_pooled_mean:.4f} +- {sd(r.val_rsf_pooled_sd)} '
-          f'{r.val_rsf_mean:.4f} +- {sd(r.val_rsf_sd)} {r.epoch_mean:6.1f}')
-if out.val_rsf_pooled_mean.notna().any():
-    best = out.dropna(subset=['val_rsf_pooled_mean']).iloc[0]
-    print(f'\nHighest pooled mean: {best.config}. Table: {os.path.join(log_dir, "confirm_configs.tsv")}')
+    print(f'{r.config:{W}s} {r.pretrained:>5s} {int(r.n_done):>5d} {r.val_rsf_mean:.4f} +- {sd(r.val_rsf_sd)} '
+          f'{r.val_rsf_pooled_mean:.4f} +- {sd(r.val_rsf_pooled_sd)} {r.epoch_mean:6.1f}')
+if out.val_rsf_mean.notna().any():
+    best = out.dropna(subset=['val_rsf_mean']).iloc[0]
+    print(f'\nHighest per-SF mean: {best.config}. Table: {os.path.join(log_dir, "confirm_configs.tsv")}')
     print(f'Next: TAG={best.config} BOOTSTRAP=1 GO=1 bash eval_batch.sh')
 else:
 

@@ -50,7 +50,7 @@ ARGS=(--model "$MODEL" --loss ce --level superfamily
       --tsv_file "$TSV" --exclude_classes "h,i,j,k,l"
       --label_smoothing "$LABEL_SMOOTHING" --early_stop_metric remote_superfamily
       --batch_size "$BATCH_SIZE" --lr "$LR" --sampling "$SAMPLING"
-      --overwrite --verbose)
+      --overwrite --verbose --save_train_list)
 [ -n "$AUX_HEADS" ] && ARGS+=(--aux_heads "$AUX_HEADS" --aux_weights "$AUX_WEIGHTS")
 [ "$MODE" = resize ] && ARGS+=(--resize)
 [ "$PRETRAINED" = no ] && ARGS+=(--no-pretrained)
