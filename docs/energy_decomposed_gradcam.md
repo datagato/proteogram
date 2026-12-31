@@ -148,7 +148,7 @@ phi_ch0 + phi_ch1 + phi_ch2  ==  cos(query, target) − cos(neutral, target)
 ```
 
 So each channel's number is a share of a genuinely measurable quantity, and
-"VdW accounts for 42% of this pair's similarity" becomes a falsifiable claim
+"the attractive channel accounts for 42% of this pair's similarity" becomes a falsifiable claim
 rather than a unit-free index. The computation reports
 `efficiency_residual` as a built-in self-check — it must be ~0.
 
@@ -181,8 +181,9 @@ uv run python validate_attribution_faithfulness.py \
     --output_dir /path/to/faithfulness
 ```
 
-`--granularity residue` (the default) masks whole residues — row *i* plus
-column *i* — which matches how a proteogram encodes structure and is the fair
+`--granularity residue` (the default) masks whole residues — row and
+column *i* of the upper triangle plus row and column *N−1−i* of the rotated
+lower triangle — which matches how a proteogram encodes structure and is the fair
 setting when comparing against the coarse Grad-CAM map; `pixel` masks
 individual residue pairs.
 
@@ -193,8 +194,8 @@ E/D ratio.
 
 ## Sample Results
 
-A sample run of all three tools on the current code (commit `16b910f` plus
-the pair-selection fix). These numbers show what the tools produce and how to
+A sample run of the two pair-based tools, run on 2026-12-30 at commit
+`92a76da`. These numbers show what the tools produce and how to
 read them. The samples are small, so treat them as a sanity check, not a
 benchmark.
 
@@ -206,10 +207,18 @@ benchmark.
 - Pairs per category: `--top_k_auto 20` for `explain_energy_channels.py` (60 pairs in total) and
   `--top_k_auto 10` for `validate_attribution_faithfulness.py` (30 pairs, 19
   distinct queries, `--granularity residue`, 3 Shapley permutations).
-- Hardware: a single RTX 4060 Ti. Each run takes a few minutes.
+- Preprocessing: resized to 200×200, as the checkpoint's metadata specifies.
+- Hardware: a single RTX 4060 Ti. Each run takes 2–3 minutes.
 
-A later run on the coarse-grained `lj_fix` proteograms, with checkpoint-matched
-preprocessing, a method comparison and a conclusion, is in
+> **These results replace an earlier run on the same pairs, and two of its
+> conclusions did not hold.** The earlier run padded images to 200×200 instead
+> of resizing them as this checkpoint was trained, which changed the cosine
+> scores by 0.10 on average. It also predated the fixes to Grad-CAM (it used
+> the target's activations) and to residue masking (it ignored the lower
+> triangle's rotation). It reported that every method beats a random ordering,
+> and that energy share rises with structural similarity. Neither is true here.
+
+A run on the coarse-grained `lj_fix` proteograms, with a method comparison and a conclusion, is in
 [`docs/results/attribution_lj_fix/`](results/attribution_lj_fix/README.md).
 
 The per-pair outputs are in
@@ -223,16 +232,17 @@ The per-pair outputs are in
 
 The pair is `d3pt9a1` (167 residues) against `d1xova1`, from the
 `same_fold_low_sim` category: same SCOP fold, low TM-score, cosine similarity
-0.751.
+0.736.
 - The combined Grad-CAM panel is coarse. It covers 7×7 cells, so read it as a region, not as individual residue pairs.
-- The three Grad × Input panels resolve individual residue pairs. All three
-  concentrate along the diagonal band of short-range contacts.
-- The channel Shapley values for this pair are φ = (−0.025, +0.033, +0.051)
-  for VdW, electrostatics and distance. They sum to the explained 0.059.
-- So the distance channel carries most of this pair's similarity, and the
-  energy share is 13% against a no-preference baseline of 67%. The Grad × Input
-  panels alone do not show this, because each panel is rescaled to its own
-  maximum.
+- The three Grad × Input panels have per-pixel resolution. All three put most
+  of their attribution in the lower triangle, which holds the electrostatic
+  and hydrophobicity terms.
+- The channel Shapley values for this pair are φ = (+0.020, +0.040, +0.038)
+  for the attractive, repulsive and distance/hydrophobicity channels. They sum
+  to the explained 0.098.
+- So the energy channels carry 61% of this pair's explained similarity, a
+  little under the 67% no-preference baseline. The Grad × Input panels alone do
+  not show this, because each panel is rescaled to its own maximum.
 
 ### Channel attribution (20 pairs per category)
 
@@ -240,28 +250,29 @@ The table reports means across pairs (± standard deviation where shown).
 
 | Category | cos(query, target) | cos(neutral, target) | Explained Δ | Gradient E/D ratio | Shapley energy share vs. 2/3 null | Pairs above null |
 |---|---|---|---|---|---|---|
-| diff_fold_low_sim | 0.778 | 0.728 | 0.050 | 4.04 ± 0.27 | −0.3 pts (median −0.2) | 50% |
-| same_fold_low_sim | 0.838 | 0.758 | 0.079 | 4.23 ± 0.48 | −6.0 ± 17.0 pts | 25% |
-| same_fold_high_sim | 0.963 | 0.818 | 0.145 | 4.56 ± 0.33 | +5.4 ± 9.5 pts | 75% |
+| diff_fold_low_sim | 0.616 | 0.583 | 0.033 | 3.87 ± 0.11 | +12.4 ± 95.9 pts (median −4.2) | 45% |
+| same_fold_low_sim | 0.740 | 0.622 | 0.118 | 3.89 ± 0.19 | −10.2 ± 27.7 pts (median −6.3) | 30% |
+| same_fold_high_sim | 0.930 | 0.574 | 0.356 | 3.98 ± 0.18 | −19.3 ± 6.2 pts (median −19.6) | 0% |
 
 What the table shows:
 
 - **The Shapley computation is exact.** Across all 60 pairs the largest
-  |Σφ − explained Δ| is 2.8e-17.
+  |Σφ − explained Δ| is 5.6e-17.
+- **For structurally similar pairs, the distance/hydrophobicity channel leads.**
+  In `same_fold_high_sim` the energy channels carry 47% of the explained
+  similarity, against a 67% null, and all 20 pairs fall below the null. Mean φ
+  is +0.073 attractive, +0.093 repulsive and +0.190 distance/hydrophobicity.
+- **The other two categories show no clear preference.** The spread between
+  pairs is larger than the mean effect in both.
 - **The gradient E/D ratio is a poor guide.**
-  - It sits at about 4 in every category and moves only a little (4.0 → 4.6).
-  - Grad × Input names electrostatics as the dominant channel in all 60 pairs.
-  - Shapley shows that the energy channels carry about their proportional share, not twice it.
+  - It sits at about 3.9 in every category (3.87 → 3.98). Read against its 2.0 null it suggests the energy channels dominate, while Shapley shows the opposite for similar pairs.
+  - Grad × Input names the repulsive channel (G) as dominant in all 60 pairs.
   - Report the Shapley numbers. Keep the gradient ratio only as a heuristic to compare against.
-- **Energy share follows structural similarity, but only weakly.**
-  - For high-TM same-fold pairs, the energy channels carry slightly more than their share (72% of the explained similarity, against a 67% null).
-  - For low-TM same-fold pairs they carry less (61%).
-  - Both effects are smaller than the spread between pairs, so neither is established at n = 20.
 - **The model's similarity has a high floor.** An all-neutral query already
-  scores 0.73–0.82 against the target, so the input explains only 0.05–0.15 of
-  cosine similarity. In `diff_fold_low_sim` the explained Δ is close to 0 for
-  some pairs. That makes the share unstable: its standard deviation is 146 pts,
-  so use the median for that row.
+  scores 0.49–0.72 against the target, so the input explains 0.36 of cosine
+  similarity in `same_fold_high_sim` but only 0.03 in `diff_fold_low_sim`.
+  There, 11 of 20 pairs have an explained Δ within ±0.05, which makes the
+  share unstable (standard deviation 96 pts). Use the median for that row.
 - **The sample is narrow.**
   - `--auto` takes the extreme pairs, so a few queries dominate each category. For example, `d3ryce1` is the query in 11 of the 20 `diff_fold_low_sim` pairs.
   - The `same_fold_high_sim` queries are short, with a median of 38 residues.
@@ -273,26 +284,37 @@ What the table shows:
 
 | Method | Deletion AUC ↓ | Insertion AUC ↑ | Gap ↑ | Pairs where gap beats random |
 |---|---|---|---|---|
-| Grad-CAM | 0.813 | 0.866 | 0.053 | 83% |
-| Grad × Input | **0.804** | 0.864 | **0.060** | **87%** |
-| Residue Shapley (3 perms) | 0.816 | 0.854 | 0.038 | 80% |
-| Random | 0.826 | 0.845 | 0.019 | — |
+| Grad-CAM | 0.684 | **0.733** | 0.049 | 47% |
+| Grad × Input | 0.665 | 0.728 | **0.063** | 47% |
+| Residue Shapley (3 perms) | **0.626** | 0.684 | 0.058 | 67% |
+| Random | 0.630 | 0.680 | 0.050 | — |
 
-- **Every method beats the random ordering, and Grad × Input does best.** Its
-  advantage over random is 0.041 ± 0.008 (standard error over 30 pairs).
-- **The advantage comes almost entirely from `same_fold_high_sim`.** There the
-  Grad × Input gap is 0.117, against 0.032 for random. In `diff_fold_low_sim`
-  every method is close to random (0.017 against 0.009), which is expected
-  when the input explains so little.
-- **Residue Shapley with 3 permutations is too noisy** to beat the gradient
-  methods here. Raise `--shapley_permutations` before using it as the
-  reference.
+Differences from random below are paired by protein pair, ± standard error
+over the 30 pairs.
+
+- **No method clearly beats the random ordering on the combined gap.** The
+  advantage is −0.001 ± 0.008 for Grad-CAM, +0.013 ± 0.012 for Grad × Input and
+  +0.008 ± 0.004 for residue Shapley.
+- **The gradient maps are sufficient but not necessary.** Restoring their top
+  residues first recovers similarity faster than random (insertion +0.054 ±
+  0.008 for Grad-CAM, +0.048 ± 0.011 for Grad × Input). Deleting those same
+  residues hurts *less* than deleting random ones (deletion +0.054 ± 0.007 and
+  +0.035 ± 0.005, where lower is better). The two effects largely cancel in the
+  gap, so report both curves.
+- **Grad × Input is ahead only in `same_fold_high_sim`** (gap 0.168 against
+  0.097 for random). In the other two categories it is level with random or
+  below it.
+- **Residue Shapley with 3 permutations is close to random on both curves**
+  (deletion −0.004 ± 0.004, insertion +0.004 ± 0.004). Raise
+  `--shapley_permutations` before using it as the reference.
+- So treat these maps as showing a region that is *enough* to produce the
+  score, not the residues the score depends on.
 
 ## Recommended Next Steps
 
 1. **Sample beyond the extremes.** `--auto` takes the top-k pairs at each end of the TM-score range, so a few queries dominate each category (see the caveats above). Draw pairs at random within each band, with one pair per query, and use 50+ pairs per category.
 2. **Report variance, not just the mean**, per category. The per-pair CSV (`channel_attribution_stats.csv`) has what you need to compute a std or CI for each category, so don't rely on the printed mean alone.
-3. **Pick one case study pair** from `same_fold_high_sim` where VdW dominates and look up the known biology — if it is a membrane protein or a tightly-packed beta-barrel, the VdW dominance is physically expected and provides a compelling narrative example.
+3. **Pick one case study pair** from `same_fold_high_sim` and look up the known biology. The distance/hydrophobicity channel leads in all 20, so split that channel by triangle first to tell Cα distance apart from hydrophobicity.
 
 ---
 
@@ -320,7 +342,7 @@ The Energy/Distance ratio — `(mean(A_VdW) + mean(A_electrostatic)) / mean(A_di
 |------------|--------|-----------|
 | **The combined Grad-CAM panel cannot resolve residue pairs** | ResNet18's last conv layer is **7×7** for a 200×200 proteogram, bilinearly upsampled to 200×200 — each cell covers ~29×29 pixels ≈ **816 residue pairs**. Per-residue-pair claims are only supportable from the Grad × Input panels, which are genuinely per-pixel; the two appear side by side in the same figure at different effective granularities | Read the combined panel as regional, not per-pair; use the decomposed panels for residue-pair claims |
 | 5 pairs per category by default in E/D ratio computation | Underpowered; high variance; not publishable as is | Increase to ≥ 20 pairs or use all available pairs |
-| Gradient × Input vs Integrated Gradients | The baseline correction fixes the channel-offset bias, but G×I still does not satisfy the completeness axiom and can miss saturation effects | Run IG as ablation (it reuses the same 128 baseline); expect a similar E/D trend |
+| Gradient × Input vs Integrated Gradients | The baseline correction fixes the channel-offset bias, but G×I still does not satisfy the completeness axiom and can miss saturation effects | Run IG as ablation (it reuses the same 128 baseline) |
 | Attribution is computed w.r.t. the query only | The target is detached, so `explain(A,B) ≠ explain(B,A)` even though `cos(A,B)` is symmetric — half the evidence is structurally invisible | Report both directions, or average them |
 | Grad-CAM applies ReLU to the CAM | Regions that *decreased* similarity are dropped, so "why is this not a match" is unanswerable | Inspect signed CAMs if negative evidence matters |
 | Channel↔force mapping is triangle-dependent | Because the proteogram stacks two maps per channel (upper vs. rotated lower triangle), channel 0 is VdW-attractive in the upper triangle and ES-attractive in the lower — "channel 0 = VdW" is only half true | Split statistics by triangle before attributing to a named force |

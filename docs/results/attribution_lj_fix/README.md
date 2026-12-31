@@ -1,20 +1,17 @@
 # Proteogram similarity attribution on `lj_fix` proteograms
 
-Run date: 2026-11-08 · branch `pr2-attribution`
+Run date: 2026-12-30 · branch `pr2-attribution`, commit `92a76da`
 
-> **Status — rerun needed for part of this report.** After this run, review
-> of #13 found that `GradCAM.compute` used the *target's* activations with the
-> query's gradients (issue 5 below), and issues 2–4 were fixed. What that
-> means for the numbers here:
+> **This replaces the 2026-11-08 run, on the same 32 pairs.** That run predated
+> the fixes to Grad-CAM (issue 5) and to residue masking (issue 3). Channel
+> Shapley values and cosines are unchanged. Three findings are not:
 >
-> - **Still valid:** channel Shapley values (they mask whole channels and use
->   no hooks) and the gradient Energy/Distance statistics. Read "VdW (R)" as
->   *attractive*, "Electrostatic (G)" as *repulsive* and "Distance (B)" as
->   *distance/hydrophobicity* (issue 2).
-> - **Need a rerun:** everything from `GradCAM.compute` — the Grad-CAM
->   location statistics and the `gradcam` faithfulness arm (issue 5) — and
->   all residue-granularity results — residue Shapley and the residue
->   deletion/insertion curves (issue 3).
+> - Grad-CAM maps are much less alike across pairs than reported (mean
+>   correlation 0.31, was 0.70).
+> - The gradient maps' insertion advantage over random roughly halved for
+>   correct matches (Grad-CAM +0.08, was +0.19), and their combined gap there
+>   is no longer better than random.
+> - Residue Shapley no longer beats random on deletion in any group.
 
 **Background.** A proteogram is an image of one protein domain. Pixel (i, j)
 encodes the interaction between residues i and j: interaction energies,
@@ -36,10 +33,10 @@ do the attribution maps actually reflect what the model relies on?
 | | Finding |
 |---|---|
 | **Channels** | Channel B (Cα distance / hydrophobicity) contributes most. Exact channel Shapley values give B about half of the explained similarity in high-similarity pairs. |
-| **Grad-CAM location** | 82% of Grad-CAM mass and 55 of 57 peaks fall below the diagonal, the half holding electrostatics and hydrophobicity. Maps for different pairs correlate at 0.70, so one map says little about the specific pair. |
-| **Faithfulness** | The gradient maps are *sufficient* but not *necessary*. Restoring their top regions rebuilds similarity fast (insertion AUC 0.91 vs 0.72 random). Deleting them hurts less than deleting random regions (0.72 vs 0.66, lower is better). |
-| **Which method** | Channel Shapley for "which channel", Grad-CAM for "which region is enough", residue Shapley (with caution) for "which residues it depends on". See [Conclusion](#conclusion). |
-| **Code issues** | Found here and in review, all since fixed: channel labels, the lower-triangle rotation in residue masking, and Grad-CAM using target activations. See [Issues found](#issues-found-in-the-branch) and the status note above. |
+| **Grad-CAM location** | 81% of Grad-CAM mass and 54 of 57 peaks fall below the diagonal, the half holding electrostatics and hydrophobicity. Where in that half varies: maps for different pairs correlate at 0.31. |
+| **Faithfulness** | The gradient maps are *sufficient* but not *necessary*. For correct matches, restoring their top regions rebuilds similarity faster than random (Grad-CAM insertion AUC 0.87 vs 0.79). Deleting them hurts less than deleting random regions (0.74 vs 0.66, lower is better). No method beats random on deletion. |
+| **Which method** | Channel Shapley for "which channel", Grad-CAM for "which region is enough". Nothing here reliably shows which residues the score depends on. See [Conclusion](#conclusion). |
+| **Code issues** | Found here and in review, all since fixed: channel labels, the lower-triangle rotation in residue masking, and Grad-CAM using target activations. See [Issues found](#issues-found-in-the-branch) and the note above. |
 
 ## Setup
 
@@ -100,8 +97,8 @@ geometry/chemistry. Each channel mixes two quantities. A lower-triangle pixel
 
 ![Grad-CAM for d1safb_ vs d1saia_](figures/gradcam_example.jpg)
 
-`d1safb_ → d1saia_`, both a.53.1.1, cosine 0.9955. The heatmap peaks in the
-lower-left, away from the diagonal contacts.
+`d1safb_ → d1saia_`, both a.53.1.1, cosine 0.9955. The heatmap peaks below
+the diagonal, with a second bright area at the left edge.
 
 ### Example: a confident error
 
@@ -110,13 +107,8 @@ lower-left, away from the diagonal contacts.
 ![Energy-decomposed Grad-CAM for d1nera_ vs d1x2na1](figures/decomposed_error.jpg)
 
 `d1nera_` (a.35.1.2) → `d1x2na1` (a.4.1.1), cosine 0.94 across different folds.
-Grad-CAM again sits in the lower-left. The per-channel Grad × Input maps
+Grad-CAM again sits below the diagonal. The per-channel Grad × Input maps
 (panels 3–5) spread over the whole lower triangle.
-
-> **Panel titles in this figure are the branch's old labels.** Read
-> "VdW (R)" as *attractive*, "Electrostatic (G)" as *repulsive* and
-> "Distance/Hydrophobicity (B)" as *distance (upper) / hydrophobicity (lower)*.
-> See issue 2 below.
 
 ## Which channels drive similarity
 
@@ -152,19 +144,22 @@ error 6×10⁻¹⁷).
 
 | Statistic (57 maps: 32 selected pairs + 25 worst-retrieved queries) | Value |
 |---|---|
-| Heatmap mass below the diagonal | 82% (range 38–94%) |
-| Peaks below the diagonal | 55 / 57 |
-| Mean correlation between maps of different pairs | 0.70 |
+| Heatmap mass below the diagonal | 81% (range 11–100%) |
+| Peaks below the diagonal | 54 / 57 |
+| Mean correlation between maps of different pairs | 0.31 |
 
-The model's last-layer attention sits in the same lower-left block for almost
-every pair. That block holds electrostatic and hydrophobicity values. Because
-the lower triangle is rotated 180°, it describes pairs among the later residues
-of the chain, not the early ones its position suggests.
+Grad-CAM favours the lower triangle, which holds electrostatic and
+hydrophobicity values, in almost every pair. The position within that half
+differs between pairs, so the maps do carry some pair-specific information.
+Because the lower triangle is rotated 180°, read positions through the
+rotation: the brightest spot in the mean map (row ≈70, column ≈42 of 200) is
+residues about 65% and 79% of the way along the chain.
 
 ## Are the maps faithful?
 
 These are deletion and insertion curves (Petsiuk et al., RISE), at residue
-granularity: row + column, masked to neutral 128. Each curve tracks cosine
+granularity: every pixel a residue owns in either triangle, masked to neutral
+128. Each curve tracks cosine
 similarity as more residues are masked or restored. **AUC** is the area under
 that curve over the 0–1 x-axis (fraction of residues masked).
 - **Deletion:** removing the top-ranked residues should drop similarity fast,
@@ -172,42 +167,49 @@ that curve over the 0–1 x-axis (fraction of residues masked).
 - **Insertion:** restoring them to a blank image should recover similarity fast,
   so higher is better.
 
-| Group | Method | Deletion AUC ↓ | Insertion AUC ↑ | Gap | Deletion vs random | Insertion vs random |
-|---|---|---:|---:|---:|---|---|
-| Correct matches | Grad-CAM | 0.723 | **0.908** | 0.185 | worse | better |
-| | Grad × Input | 0.697 | 0.867 | 0.170 | worse | better |
-| | Residue Shapley | **0.642** | 0.750 | 0.108 | slightly better | slightly better |
-| | Random | 0.657 | 0.721 | 0.063 | | |
-| Confident errors | Grad-CAM | 0.711 | **0.848** | 0.137 | worse | better |
-| | Grad × Input | 0.687 | 0.806 | 0.119 | worse | better |
-| | Residue Shapley | **0.639** | 0.725 | 0.086 | about equal | slightly better |
-| | Random | 0.645 | 0.702 | 0.057 | | |
-| Missed relatives | Grad-CAM | 0.630 | 0.627 | −0.003 | worse | about equal |
-| | Grad × Input | 0.628 | 0.626 | −0.002 | worse | about equal |
-| | Residue Shapley | 0.598 | 0.626 | 0.028 | about equal | about equal |
-| | Random | 0.599 | 0.610 | 0.011 | | |
-| Control | Grad-CAM | 0.500 | 0.429 | −0.071 | about equal | worse |
-| | Grad × Input | 0.506 | 0.459 | −0.047 | about equal | worse |
-| | Residue Shapley | 0.500 | 0.506 | 0.005 | about equal | about equal |
-| | Random | 0.501 | 0.488 | −0.013 | | |
+| Group | Method | Deletion AUC ↓ | Insertion AUC ↑ | Gap | Deletion − random | Insertion − random | Gap − random |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Correct matches | Grad-CAM | 0.744 | **0.870** | 0.126 | +0.089 ± 0.013 | +0.079 ± 0.008 | −0.011 ± 0.016 |
+| | Grad × Input | 0.717 | 0.858 | 0.141 | +0.063 ± 0.011 | +0.067 ± 0.014 | +0.004 ± 0.022 |
+| | Residue Shapley | 0.658 | 0.828 | **0.170** | +0.003 ± 0.005 | +0.037 ± 0.010 | +0.034 ± 0.008 |
+| | Random | **0.655** | 0.791 | 0.136 | | | |
+| Confident errors | Grad-CAM | 0.720 | **0.836** | 0.116 | +0.075 ± 0.013 | +0.096 ± 0.014 | +0.021 ± 0.014 |
+| | Grad × Input | 0.698 | 0.820 | **0.122** | +0.053 ± 0.008 | +0.079 ± 0.015 | +0.027 ± 0.012 |
+| | Residue Shapley | 0.651 | 0.768 | 0.117 | +0.006 ± 0.007 | +0.027 ± 0.008 | +0.022 ± 0.007 |
+| | Random | **0.645** | 0.740 | 0.095 | | | |
+| Missed relatives | Grad-CAM | 0.641 | 0.641 | 0.000 | +0.044 ± 0.010 | +0.020 ± 0.008 | −0.024 ± 0.010 |
+| | Grad × Input | 0.641 | 0.627 | −0.014 | +0.044 ± 0.006 | +0.005 ± 0.007 | −0.038 ± 0.008 |
+| | Residue Shapley | 0.601 | **0.642** | **0.041** | +0.004 ± 0.004 | +0.020 ± 0.003 | +0.017 ± 0.006 |
+| | Random | **0.597** | 0.622 | 0.024 | | | |
+| Control | Grad-CAM | 0.508 | 0.448 | −0.060 | +0.010 ± 0.013 | −0.023 ± 0.011 | −0.034 ± 0.009 |
+| | Grad × Input | 0.515 | 0.450 | −0.065 | +0.018 ± 0.010 | −0.021 ± 0.007 | −0.039 ± 0.007 |
+| | Residue Shapley | 0.498 | **0.489** | **−0.009** | +0.001 ± 0.005 | +0.018 ± 0.004 | +0.017 ± 0.006 |
+| | Random | **0.497** | 0.471 | −0.026 | | | |
+
+The last three columns are differences on the same pair, ± standard error over
+the 8 pairs. A positive deletion difference is worse than random; a positive
+insertion or gap difference is better.
 
 ![Faithfulness curves, correct matches](figures/faith_high.jpg)
 
 *Correct matches.* Left: Grad-CAM (blue) keeps similarity high while its top
 regions are removed, so it does worse than random (red) on deletion. Right:
-Grad-CAM and Grad × Input restore similarity far faster than random.
+Grad-CAM and Grad × Input restore similarity faster than random, with residue
+Shapley in between.
 
 ![Faithfulness curves, missed relatives](figures/faith_low.jpg)
 
-*Missed relatives.* No method separates from random, as expected when there is
-almost nothing to explain.
+*Missed relatives.* There is almost nothing to explain here: the whole curve
+spans about 0.1 of cosine similarity, and it rises above the full image's score
+partway through.
 
-**Reading.** The regions Grad-CAM picks are enough on their own to rebuild the
-similarity. The model does not depend on them, though: once they are removed,
-other regions carry the same signal. Residue Shapley (3 sampled orders per
-pair) is best on deletion but only slightly ahead of random. Present Grad-CAM
-as "a region sufficient for this score", not "the residues that cause the
-similarity".
+**Reading.** For high-similarity pairs, the regions the gradient maps pick are
+enough on their own to rebuild much of the similarity. The model does not
+depend on them, though: once they are removed, other regions carry the same
+signal. Residue Shapley (3 sampled orders per pair) has a small but consistent
+gap advantage over random in all four groups, and it comes entirely from
+insertion. On deletion it matches random. Present Grad-CAM as "a region
+sufficient for this score", not "the residues that cause the similarity".
 
 ## Conclusion
 
@@ -215,45 +217,42 @@ similarity".
 superfamily. For high-similarity pairs, about 40% of the similarity is
 explained by the image content, measured against a blank image. Channel B
 (distance / hydrophobicity) carries the largest share, then the repulsive
-channel, then the attractive one. The gradient methods mainly show *where* the
-network looks, which is nearly the same lower-triangle block for every pair.
-They do not show what the score depends on. None of the methods tells
-correct matches apart from confident cross-fold errors, so these tools cannot
-yet explain *why* the model makes those errors.
+channel, then the attractive one. The gradient methods show a region that is
+enough to produce the score, usually in the lower triangle. They do not show
+what the score depends on, and neither does residue Shapley at 3 permutations.
+Correct matches and confident cross-fold errors look alike on average in
+channel mix and in Grad-CAM location (87% and 85% of mass below the diagonal),
+so these tools cannot yet explain *why* the model makes those errors.
 
 ### Which method to use when
 
 | Question you want answered | Best method here | Why | Cost per pair |
 |---|---|---|---|
 | Which channel (attractive / repulsive / distance-hydrophobicity) drives this similarity? | **Channel Shapley** | Exact, sums to the explained similarity, and differs between groups. The gradient channel summary was the same in every group. | 8 forward passes |
-| Which region is *enough* to make the query look like the target? | **Grad-CAM** | Best insertion AUC in both high-similarity groups (0.91, 0.85 vs 0.72, 0.70 random) | 1 backward pass |
-| Which region, at residue-pair resolution, for a figure? | **Grad × Input** | Per-pixel and per-channel, with insertion close to Grad-CAM (0.87 vs 0.91). Grad-CAM's 7×7 grid can't resolve residue pairs. | 1 backward pass |
-| Which residues does the score *depend on*: remove them and similarity drops? | **Residue Shapley**, with caution | The only method at or below random on deletion. At 3 permutations the margin is small (0.642 vs 0.657). | 3 × (N+1) forward passes, about 600 at N=200 |
+| Which region is *enough* to make the query look like the target? | **Grad-CAM** | Best insertion AUC in both high-similarity groups (0.87, 0.84 vs 0.79, 0.74 random) | 1 backward pass |
+| Which region, at residue-pair resolution, for a figure? | **Grad × Input** | Per-pixel and per-channel, with insertion close to Grad-CAM (0.86 vs 0.87). Grad-CAM's 7×7 grid can't resolve residue pairs. | 1 backward pass |
+| Which residues does the score *depend on*: remove them and similarity drops? | None yet | No method beats random on deletion. Residue Shapley is level with random at 3 permutations; try more before ruling it out. | 3 × (N+1) forward passes, about 600 at N=200 |
 | Why does the model confuse two different folds? | None yet | Channel mix and Grad-CAM location look the same for correct matches and confident errors | — |
-| Explaining a low-similarity pair | Don't | Similarity is at or below a blank image. No method beats random. | — |
+| Explaining a low-similarity pair | Don't | Similarity is close to or below that of a blank image, so there is little to explain. The gradient maps do worse than random on the gap. | — |
 
 ### Practical rules
 
 1. **Check how much there is to explain first.** If cos(query, target) −
    cos(blank, target) is near zero or negative, skip attribution. That was the
    case for missed relatives (+0.04) and controls (−0.11).
-2. **Use Grad-CAM to make a figure, not to make a claim.** Its maps correlate
-   at 0.70 across unrelated pairs, so describe it as "a region sufficient for
-   this score", not "the residues that cause the similarity". (Measured
-   before the issue 5 fix, which mixed in target activations; recheck after
-   the rerun.)
+2. **Use Grad-CAM to make a figure, not to make a claim.** Describe it as "a
+   region sufficient for this score", not "the residues that cause the
+   similarity". Deleting that region hurts less than deleting random residues.
 3. **Report channel Shapley, not the gradient energy/distance ratio.** The
    ratio stayed at 3.7 whether the pair was a true match or a random control.
-4. **Before trusting residue-level results, rerun them with the lower-triangle
-   fix** (issue 3 below) and raise `--shapley_permutations` until the method ranking
-   stops changing.
+4. **Before trusting residue-level results, raise `--shapley_permutations`**
+   until the method ranking stops changing.
 
 ### Next steps
 
-- Rerun the Grad-CAM and residue-level parts now that issues 2–5 are fixed (see the status note).
+- Rerun residue Shapley with many more permutations to see whether it separates from random on deletion.
 - Use 30 or more pairs per group, ideally with TM-scores, so the group differences can be tested statistically.
-- Compare confident errors against correct matches at residue level, once
-  issue 3 is fixed, to look for what drives cross-fold confusion.
+- Compare confident errors against correct matches at residue level, to look for what drives cross-fold confusion.
 
 ## Issues found in the branch
 
@@ -263,16 +262,16 @@ yet explain *why* the model makes those errors.
    residues were cropped. The fix adds `configure_preprocessing_from_meta` and
    `load_model_input_array` in `proteogram/v2/gradcam.py`. They are used by
    `masking.py`, `image_similarity.py` and the three scripts. Figures now show
-   the image the model saw, so heatmaps line up with it. The earlier results
-   in [`../attribution/`](../attribution/) were produced before this fix.
-2. **Channel labels are wrong for half the image. Fixed.** Figures and
-   stats call R "VdW", G "Electrostatic" and B "Distance". That is only true
-   for the upper triangle: R is attractive, G is repulsive, B is distance or
-   hydrophobicity. "Dominant = Electrostatic (G)" really means "the repulsive
+   the image the model saw, so heatmaps line up with it. The results
+   in [`../attribution/`](../attribution/) were rerun with this fix on 2026-12-30.
+2. **Channel labels were wrong for half the image. Fixed.** Figures and
+   stats called R "VdW", G "Electrostatic" and B "Distance", but each channel
+   holds a different quantity in each triangle: R is attractive, G is repulsive, B is distance or
+   hydrophobicity. "Dominant = Electrostatic (G)" really meant "the repulsive
    channel". Channels are now named Attractive (R), Repulsive (G) and
    Distance/Hydrophobicity (B) (`gradcam.CHANNEL_NAMES`), and decomposed
    figures show what each holds in each triangle.
-3. **Residue masking ignores the 180° rotation. Fixed.**
+3. **Residue masking ignored the 180° rotation. Fixed.**
    `masking.mask_residues` blanked row i and column i. In the lower triangle
    that removes residue N−1−i, not residue i. So residue Shapley and the
    residue faithfulness curves mixed two residues per "player".
@@ -282,7 +281,7 @@ yet explain *why* the model makes those errors.
 4. **Empty summary with `--pairs_file`. Fixed.**
    `explain_energy_channels.py` printed its per-group summary only for
    `--auto` group names, so it was blank for user-supplied pairs. The
-   combined CSVs here were written separately.
+   combined CSVs here are written by `reproduce/summarize.py`.
 5. **Grad-CAM used the target's activations. Fixed (found in review).**
    `GradCAM.compute` registered its forward hook before embedding the
    target, so the target pass overwrote the query's activations and maps
@@ -307,7 +306,7 @@ yet explain *why* the model makes those errors.
 | [`data/selected_pairs.tsv`](data/selected_pairs.tsv) | The 32 pairs, cosine and SCOPe sccs |
 | [`data/channel_attribution_stats.csv`](data/channel_attribution_stats.csv) | One row per pair: gradient stats and channel Shapley values |
 | [`data/faithfulness_summary.csv`](data/faithfulness_summary.csv) | One row per group × method |
-| [`reproduce/`](reproduce/) | `config.example.yml` (copy to `config.yml`), `make_pairs.py`, `run_explain.sh` |
+| [`reproduce/`](reproduce/) | `config.example.yml` (copy to `config.yml`), `make_pairs.py`, `run_explain.sh`, `summarize.py` |
 | `figures/` | Figures used above |
 
 ## Reproduce
@@ -324,6 +323,7 @@ Data lives in `scripts/data/`, which is git-ignored. You need these inputs:
 Then, from the repo root:
 
 ```bash
+REPO=$PWD
 R=scripts/data/explainability_lj_fix
 mkdir -p $R/corpus && cp docs/results/attribution_lj_fix/reproduce/* $R/
 mv $R/config.example.yml $R/config.yml
@@ -333,7 +333,8 @@ while read id; do
 done < scripts/data/test_list_for_model__resnet18_lr0.001_bs8_e53_seed0_max_image_size300_input200_resize_min_class_size20_level-superfamily_lossce_acc93.9.lst
 
 cd $R
-uv run --project ../../.. python ../../v2/measure_similarity_v2.py --overwrite
-uv run --project ../../.. python make_pairs.py proteogram_sim_results.tsv ../dir.cla.scope.2.08-stable.txt . 8
+uv run --project $REPO python $REPO/scripts/v2/measure_similarity_v2.py --overwrite
+uv run --project $REPO python make_pairs.py proteogram_sim_results.tsv ../dir.cla.scope.2.08-stable.txt . 8
 ./run_explain.sh > run_explain.log 2>&1
+uv run --project $REPO python summarize.py results/   # tables, channel_shapley.png, mean_map.png
 ```
