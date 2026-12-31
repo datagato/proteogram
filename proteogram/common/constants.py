@@ -594,7 +594,8 @@ MARTINI_BB_SHEET_ELASTIC = {2: (0.640, 2500.0), 3: (0.970, 2500.0)}   # offset: 
 # kJ/(mol·nm²) (-ef 700, -el 0, -eu 0.9, -ea 0: no distance decay). Residues
 # up to MARTINI_EN_RES_MIN_DIST apart in the residue graph (sequence neighbours
 # plus disulfide links) get no elastic bond (martini3001 res_min_dist 3), and
-# bonds stay within one connected molecule (-eunit molecule). Dummy gap beads
+# bonds stay within one connected molecule (-eunit molecule); the two sides of
+# a chain gap count as one molecule. Dummy gap beads
 # get none. martini3001 writes these as GROMACS bond type 1, which with
 # nrexcl = 1 also excludes the bonded BB pair from LJ/Coulomb. Here the pair is
 # kept (MARTINI_EN_EXCLUDE_PAIRS = False) so backbone contacts stay in the
@@ -616,3 +617,29 @@ MARTINI_EN_EXCLUDE_PAIRS    = False
 MARTINI_USE_DISULFIDES          = True
 MARTINI_DISULFIDE_SG_CUTOFF_NM  = 0.216
 MARTINI_DISULFIDE_R0_NM         = 0.24
+
+# ── Chain gaps ───────────────────────────────────────────────────────────────
+# Consecutive residues whose CA atoms are further apart than this are not
+# bonded: residues are missing between them. Residue numbers are not used, as
+# they often jump where the chain is continuous. Bonded CA–CA distances are
+# ≤ 0.42 nm; distances across one or more missing residues are nearly all
+# > 0.5 nm. No bond, angle or dihedral crosses a gap. If the elastic network
+# does not already link its two ends, one bond with the elastic-network force
+# constant holds them at their input distance.
+MARTINI_GAP_CA_CUTOFF_NM = 0.45
+# Old behaviour (True): bridge every jump in residue numbering with dummy GLY
+# beads on a straight line. This often fails: the beads overlap when many
+# residues are missing over a short distance, can run through the protein, and
+# start with 180° angles, where the coil angle potential is singular.
+MARTINI_FILL_GAPS        = False
+
+# ── Position restraints during minimization and equilibration ────────────────
+# Harmonic restraints, E = k/2·|r − r0|², holding the backbone beads at their
+# input-structure positions while the solvent and box relax. k = 1000
+# kJ/(mol·nm²) is the usual GROMACS/Martini POSRES value. They are switched off
+# for the last MARTINI_POSRES_RELEASE_PS of equilibration, so the protein
+# relaxes before production, and removed from the system before production.
+MARTINI_USE_POSITION_RESTRAINTS = True
+MARTINI_POSRES_FORCE_K          = 1000.0   # kJ/(mol·nm²)
+MARTINI_POSRES_SIDECHAINS       = False    # also restrain side-chain beads
+MARTINI_POSRES_RELEASE_PS       = 100.0    # ps

@@ -6,8 +6,10 @@ bead types, masses, bonds, constraints, angles, ring dihedrals, the TRP virtual
 site and secondary-structure-dependent backbone terms. Explicit CG water (W
 beads, ~4 H₂O each) and Na⁺/Cl⁻ ions neutralize the system and add 0.15 M salt.
 A martinize2-style BB elastic network and CYS–CYS disulfide constraints are on
-by default (``elastic_network`` / ``disulfides`` arguments). Not included: Gō
-model, charged termini and the optional side-chain "scFix" corrections.
+by default (``elastic_network`` / ``disulfides`` arguments). Backbone position
+restraints hold the input structure during minimization and equilibration, also
+by default (``position_restraints``), and are gone before production. Not
+included: Gō model, charged termini and the optional side-chain "scFix" corrections.
 
 Residue representation
 ----------------------
@@ -86,7 +88,8 @@ from openmm.app import (
 from openmm import (
     LangevinMiddleIntegrator, MonteCarloBarostat, Platform, System,
     HarmonicBondForce, CustomAngleForce, PeriodicTorsionForce,
-    CustomTorsionForce, CustomNonbondedForce, LocalCoordinatesSite, Vec3,
+    CustomTorsionForce, CustomNonbondedForce, CustomExternalForce,
+    LocalCoordinatesSite, Vec3,
     Discrete2DFunction,
 )
 from openmm.unit import (
@@ -130,13 +133,22 @@ from ..common.constants import (
     MARTINI_USE_DISULFIDES       as _USE_DISULFIDES,
     MARTINI_DISULFIDE_SG_CUTOFF_NM as _DISULFIDE_SG_CUTOFF_NM,
     MARTINI_DISULFIDE_R0_NM      as _DISULFIDE_R0_NM,
+    MARTINI_GAP_CA_CUTOFF_NM     as _GAP_CA_CUTOFF_NM,
+    MARTINI_FILL_GAPS            as _FILL_GAPS,
+    MARTINI_USE_POSITION_RESTRAINTS as _USE_POSITION_RESTRAINTS,
+    MARTINI_POSRES_FORCE_K       as _POSRES_FORCE_K,
+    MARTINI_POSRES_SIDECHAINS    as _POSRES_SIDECHAINS,
+    MARTINI_POSRES_RELEASE_PS    as _POSRES_RELEASE_PS,
     MARTINI_WATER_MASS           as _WATER_MASS,
     MARTINI_ION_MASS_NA          as _ION_MASS_NA,
     MARTINI_ION_MASS_CL          as _ION_MASS_CL,
 )
 
-# Martini type of the dummy GLY backbone bead inserted at chain gaps.
+# Martini type of the dummy GLY backbone bead inserted at gaps by fill_gaps.
 _DUMMY_BB_TYPE = _RESIDUES['GLY']['beads'][0][0]
+
+# Global parameter holding the position-restraint force constant.
+_POSRES_PARAMETER = 'k_posres'
 
 # Placeholder unit cell (P 1, 1 Å cube) for PDB files without a CRYST1 record.
 _PLACEHOLDER_CRYST1 = (
@@ -189,6 +201,16 @@ class MartiniNonBondedForceModel:
             (default MARTINI_USE_ELASTIC_NETWORK).
         disulfides (bool): Add CYS–CYS disulfide constraints
             (default MARTINI_USE_DISULFIDES).
+        position_restraints (bool): Restrain backbone beads to the input
+            structure during minimization and equilibration
+            (default MARTINI_USE_POSITION_RESTRAINTS).
+        restrain_sidechains (bool): Restrain side-chain beads as well
+            (default MARTINI_POSRES_SIDECHAINS).
+        restraint_k (float): Restraint force constant in kJ/(mol·nm²)
+            (default MARTINI_POSRES_FORCE_K).
+        fill_gaps (bool): Bridge jumps in residue numbering with dummy GLY
+            beads instead of breaking the chain where residues are missing
+            (default MARTINI_FILL_GAPS, off; it often fails).
         topology: OpenMM Topology.
         positions: Bead positions (list of Vec3).
         system (System): OpenMM System.
@@ -213,6 +235,10 @@ class MartiniNonBondedForceModel:
         use_gpu: bool = False,
         elastic_network: bool = _USE_ELASTIC_NETWORK,
         disulfides: bool = _USE_DISULFIDES,
+        position_restraints: bool = _USE_POSITION_RESTRAINTS,
+        restrain_sidechains: bool = _POSRES_SIDECHAINS,
+        restraint_k: float = _POSRES_FORCE_K,
+        fill_gaps: bool = _FILL_GAPS,
         **kwargs,
     ):
         self.pdb_path    = pdb_path
@@ -221,6 +247,10 @@ class MartiniNonBondedForceModel:
         self.timestep    = timestep * femtoseconds
         self.elastic_network = elastic_network
         self.disulfides      = disulfides
+        self.position_restraints = position_restraints
+        self.restrain_sidechains = restrain_sidechains
+        self.restraint_k         = restraint_k
+        self.fill_gaps           = fill_gaps
         self.use_gpu     = use_gpu
         self.debug       = False
 
@@ -406,7 +436,8 @@ class MartiniNonBondedForceModel:
              virtual sites), water particles, ion particles; bonds, constraints,
              angles and dihedrals for the protein; shifted LJ-12-6 and
              reaction-field Coulomb as CutoffPeriodic CustomNonbondedForces
-             covering all particles; MonteCarloBarostat at 1 bar.
+             covering all particles; MonteCarloBarostat at 1 bar; position
+             restraints on the protein (removed again before production).
         """
         parser = PDBParser(QUIET=True)
         structure = parser.get_structure("protein", self.pdb_path)
@@ -417,7 +448,8 @@ class MartiniNonBondedForceModel:
         residue_names: list[str] = []
         residue_bead_ranges: list[tuple[int, int]] = []
         bb_bead_indices: list[int] = []
-        residue_seq_info: list[tuple[str, int]] = []  # (chain_id, seq_num) for gap detection
+        residue_seq_info: list[tuple[str, int]] = []  # (chain_id, seq_num)
+        residue_ca_nm: list[np.ndarray] = []   # CA position (nm) for gap detection
         residue_sg_nm: list = []   # CYS SG position (nm) for disulfide detection, else None
 
         for chain in model_struct.get_chains():
@@ -434,6 +466,7 @@ class MartiniNonBondedForceModel:
                 ri = len(residue_names)
                 residue_names.append(resname)
                 residue_seq_info.append((chain.id, res.id[1]))
+                residue_ca_nm.append(res['CA'].get_vector().get_array() / 10.0)
                 residue_sg_nm.append(
                     res['SG'].get_vector().get_array() / 10.0
                     if resname == 'CYS' and 'SG' in res else None)
@@ -455,7 +488,17 @@ class MartiniNonBondedForceModel:
         if not beads_data:
             raise ValueError(f"No recognised residues found in {self.pdb_path}")
 
-        # ── Gap filling: insert dummy GLY beads at backbone gaps ──────────────
+        # ── Chain gaps ────────────────────────────────────────────────────────
+        # By default the chain is broken where consecutive CA atoms are too far
+        # apart to be bonded (see _build_bonded_topology).
+        gap_before = [False] * len(residue_names)
+        if not self.fill_gaps:
+            gap_before = self._find_chain_gaps(
+                [chain_id for chain_id, _ in residue_seq_info], residue_ca_nm)
+            if any(gap_before):
+                print(f"  Chain breaks: {sum(gap_before)} (missing residues)")
+
+        # ── Gap filling (fill_gaps only): dummy GLY beads at backbone gaps ────
         # When consecutive residues within the same chain are not sequence-
         # adjacent (missing loop in crystal structure), insert dummy GLY BB
         # beads at linearly interpolated positions to restore chain connectivity.
@@ -470,7 +513,7 @@ class MartiniNonBondedForceModel:
         n_dummy = 0
 
         for ri in range(len(residue_names)):
-            if ri > 0:
+            if self.fill_gaps and ri > 0:
                 cid_prev, seq_prev = residue_seq_info[ri - 1]
                 cid_curr, seq_curr = residue_seq_info[ri]
                 if cid_prev == cid_curr and seq_curr > seq_prev + 1:
@@ -546,6 +589,7 @@ class MartiniNonBondedForceModel:
             residue_seq_info, ss_classes, beads_data,
             residue_sg_nm=residue_sg_nm if self.disulfides else None,
             is_dummy=filled_is_dummy,
+            gap_before=None if self.fill_gaps else gap_before,
             elastic_network=self.elastic_network,
         )
         bond_list = topo['bonds']             # (i, j, r0_nm, k) harmonic
@@ -777,6 +821,16 @@ class MartiniNonBondedForceModel:
         # MonteCarloBarostat at 1 atm, update every 25 steps
         system.addForce(MonteCarloBarostat(1.0 * bar, self.temperature, 25))
 
+        if self.position_restraints:
+            restrained = self._restrained_bead_indices()
+            system.addForce(self._build_position_restraint_force(
+                restrained, protein_pos_box, self.restraint_k))
+            print(f"  Position restraints: {len(restrained)} "
+                  f"{'protein' if self.restrain_sidechains else 'BB'} beads, "
+                  f"k = {self.restraint_k:g} kJ/(mol·nm²)")
+        else:
+            print("  Position restraints: off")
+
         self.system = system
 
         charged = int(np.count_nonzero(self._bead_charges))
@@ -786,6 +840,91 @@ class MartiniNonBondedForceModel:
               f"{len(topo['angles'])} angles, "
               f"{len(topo['dihedrals']) + len(topo['impropers'])} dihedrals, "
               f"{len(topo['vsites'])} virtual sites, {charged} charged protein beads")
+
+    # ── chain gaps ────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _find_chain_gaps(chain_ids: list[str], ca_nm: list) -> list[bool]:
+        """Flag each residue not bonded to the previous one in its chain.
+
+        Uses the CA–CA distance only. Residue numbers often jump where the
+        chain is continuous, so they do not show whether residues are missing.
+        """
+        return [
+            ri > 0 and chain_ids[ri] == chain_ids[ri - 1]
+            and float(np.linalg.norm(ca_nm[ri] - ca_nm[ri - 1])) > _GAP_CA_CUTOFF_NM
+            for ri in range(len(chain_ids))
+        ]
+
+    # ── position restraints ───────────────────────────────────────────────────
+
+    def _restrained_bead_indices(self) -> np.ndarray:
+        """Protein beads to restrain: BB beads, or all with restrain_sidechains.
+
+        Skips dummy gap beads, whose positions are interpolated rather than
+        observed, and virtual sites, which follow their constructing beads.
+        """
+        keep = ~self._dummy_residue_mask[self._bead_to_residue] & ~self._vsite_mask
+        if not self.restrain_sidechains:
+            is_bb = np.zeros(self._n_protein_beads, dtype=bool)
+            is_bb[self._bb_bead_indices] = True
+            keep &= is_bb
+        return np.flatnonzero(keep)
+
+    @staticmethod
+    def _build_position_restraint_force(
+        bead_indices: np.ndarray, positions_nm: np.ndarray, k: float
+    ) -> CustomExternalForce:
+        """Harmonic restraint of each bead to its position in positions_nm (nm).
+
+        periodicdistance keeps the restraint valid when a stage starts from
+        positions wrapped into the primary box.
+        """
+        force = CustomExternalForce(
+            f"0.5*{_POSRES_PARAMETER}*periodicdistance(x, y, z, x0, y0, z0)^2")
+        force.addGlobalParameter(_POSRES_PARAMETER, float(k))
+        for name in ('x0', 'y0', 'z0'):
+            force.addPerParticleParameter(name)
+        for b in bead_indices:
+            force.addParticle(int(b), [float(v) for v in positions_nm[b]])
+        return force
+
+    def _position_restraint_index(self) -> Optional[int]:
+        """Index of the position-restraint force in self.system, or None."""
+        if self.system is None:
+            return None
+        for i in range(self.system.getNumForces()):
+            if isinstance(self.system.getForce(i), CustomExternalForce):
+                return i
+        return None
+
+    def _remove_position_restraints(self) -> None:
+        """Remove the restraint force, so later simulations run without it."""
+        index = self._position_restraint_index()
+        if index is not None:
+            self.system.removeForce(index)
+
+    def _run_equilibration_steps(
+        self, stage: str, steps: int, report_interval: int, release: bool
+    ) -> None:
+        """Advance an equilibration stage, optionally releasing the restraints.
+
+        With ``release``, the restraints are switched off for the last
+        MARTINI_POSRES_RELEASE_PS of the stage (at most half of it), so the
+        protein relaxes before production frames are collected.
+        """
+        free_steps = 0
+        if release and self._position_restraint_index() is not None:
+            release_steps = round(
+                _POSRES_RELEASE_PS / self.timestep.value_in_unit(picosecond))
+            free_steps = min(release_steps, steps // 2)
+        held_steps = steps - free_steps
+        self._step_with_energy_logging(stage, held_steps, report_interval)
+        if free_steps:
+            print(f"  Releasing position restraints for the last {free_steps} steps")
+            self.simulation.context.setParameter(_POSRES_PARAMETER, 0.0)
+            self._step_with_energy_logging(
+                stage, free_steps, report_interval, steps_before=held_steps)
 
     # ── bonded topology ───────────────────────────────────────────────────────
 
@@ -800,6 +939,7 @@ class MartiniNonBondedForceModel:
         residue_sg_nm: Optional[list] = None,
         is_dummy: Optional[list[bool]] = None,
         elastic_network: bool = False,
+        gap_before: Optional[list[bool]] = None,
     ) -> dict:
         """Build the Martini 3 (martini3001) bonded terms for the protein.
 
@@ -816,7 +956,10 @@ class MartiniNonBondedForceModel:
           sheet elastic  BB(i)–BB(i+2), BB(i)–BB(i+3) bonds inside every run
                          of four consecutive extended residues
 
-        Backbone terms only connect residues in the same chain. Sets
+        Backbone terms only connect residues in the same chain, with no gap
+        between them (``gap_before[ri]``: residues are missing just before
+        ``ri``). The two ends of a gap get one bond at their input distance
+        (k 700), unless the elastic network already links them. Sets
         ``is_vsite`` on every entry of ``beads_data``.
 
         Optional martinize2 extras:
@@ -883,9 +1026,12 @@ class MartiniNonBondedForceModel:
         bb = bb_bead_indices
         is_pro = [r == 'PRO' for r in residue_names]
 
+        gap = gap_before or [False] * n_res
+
         def same_chain(start: int, length: int) -> bool:
             return (start + length <= n_res
-                    and all(chain[start + k] == chain[start] for k in range(length)))
+                    and all(chain[start + k] == chain[start] for k in range(length))
+                    and not any(gap[start + 1:start + length]))
 
         for ri in range(n_res - 1):
             if not same_chain(ri, 2):
@@ -951,6 +1097,7 @@ class MartiniNonBondedForceModel:
 
         # Elastic network over BB beads (martinize2 -elastic defaults).
         n_elastic = 0
+        elastic_pairs: set[tuple[int, int]] = set()
         if elastic_network:
             # Residue graph: sequence neighbours in a chain plus disulfides.
             res_adj: list[set[int]] = [set() for _ in range(n_res)]
@@ -970,7 +1117,9 @@ class MartiniNonBondedForceModel:
                 stack = [start]
                 while stack:
                     u = stack.pop()
-                    for v in res_adj[u]:
+                    across_gap = ([u - 1] if gap[u] else []) + (
+                        [u + 1] if u + 1 < n_res and gap[u + 1] else [])
+                    for v in [*res_adj[u], *across_gap]:
                         if molecule[v] < 0:
                             molecule[v] = start
                             stack.append(v)
@@ -998,8 +1147,17 @@ class MartiniNonBondedForceModel:
                         continue
                     bonds.append((bb[ra], bb[rb], round(float(d), 5), _EN_FORCE_K))
                     n_elastic += 1
+                    elastic_pairs.add((ra, rb))
                     if _EN_EXCLUDE_PAIRS:
                         extra_exclusions.add((min(bb[ra], bb[rb]), max(bb[ra], bb[rb])))
+
+        # Hold the ends of each gap at their input distance, so that parts of a
+        # broken chain cannot drift apart. The pair keeps its nonbonded terms.
+        for rb in range(1, n_res):
+            if gap[rb] and (rb - 1, rb) not in elastic_pairs:
+                d = float(np.linalg.norm(
+                    beads_data[bb[rb]]['pos_nm'] - beads_data[bb[rb - 1]]['pos_nm']))
+                bonds.append((bb[rb - 1], bb[rb], round(d, 5), _EN_FORCE_K))
 
         return {
             'bonds': bonds, 'constraints': constraints, 'angles': angles,
@@ -1352,6 +1510,12 @@ class MartiniNonBondedForceModel:
         steps: int = DEFAULT_NVT_STEPS,
         report_interval: int = DEFAULT_REPORTING_INTERVAL,
     ) -> None:
+        """NVT equilibration — thermalise at constant volume.
+
+        Args:
+            steps: Number of integration steps.
+            report_interval: Steps between StateDataReporter outputs.
+        """
         # Disable barostat so this is a true constant-volume phase.
         # The system is under-dense immediately after solvation; allowing
         # box rescaling before the temperature is established causes the
@@ -1384,6 +1548,7 @@ class MartiniNonBondedForceModel:
         self,
         steps: int = DEFAULT_NVT_STEPS,
         report_interval: int = DEFAULT_REPORTING_INTERVAL,
+        release_restraints: bool = True,
     ) -> None:
         """NPT equilibration — allow box volume to relax under barostat control.
 
@@ -1394,6 +1559,8 @@ class MartiniNonBondedForceModel:
         Args:
             steps: Number of integration steps.
             report_interval: Steps between StateDataReporter outputs.
+            release_restraints: Release the position restraints near the end
+                of this stage.
         """
         print(f"Running NPT equilibration for {steps} steps...")
         self._create_new_simulation()
@@ -1403,7 +1570,8 @@ class MartiniNonBondedForceModel:
                               step=True, potentialEnergy=True,
                               temperature=True, volume=True, separator='\t')
         )
-        self._step_with_energy_logging('npt', steps, report_interval)
+        self._run_equilibration_steps(
+            'npt', steps, report_interval, release_restraints)
         state = self.simulation.context.getState(
             getPositions=True, getParameterDerivatives=False,
             enforcePeriodicBox=True,
@@ -1426,10 +1594,12 @@ class MartiniNonBondedForceModel:
         ])
         del state
         self.cleanup_all_resources(final_run=False)
+        if release_restraints:
+            self._remove_position_restraints()
         print("NPT equilibration complete.")
 
     def _step_with_energy_logging(
-        self, stage: str, steps: int, log_interval: int
+        self, stage: str, steps: int, log_interval: int, steps_before: int = 0
     ) -> None:
         """Advance the simulation, recording potential energy for debug plots.
 
@@ -1443,6 +1613,8 @@ class MartiniNonBondedForceModel:
             stage: Key into ``self.energy_log`` to accumulate into.
             steps: Total integration steps to advance.
             log_interval: Steps between energy snapshots (debug mode only).
+            steps_before: Steps already run in this stage, added to the logged
+                times when a stage is split over several calls.
         """
         if not self.debug:
             self.simulation.step(steps)
@@ -1458,7 +1630,8 @@ class MartiniNonBondedForceModel:
             state = self.simulation.context.getState(getEnergy=True)
             energy_kj = state.getPotentialEnergy().value_in_unit(kilojoules_per_mole)
             del state
-            self.energy_log[stage]['time_ps'].append(done * timestep_ps)
+            self.energy_log[stage]['time_ps'].append(
+                (steps_before + done) * timestep_ps)
             self.energy_log[stage]['energy_kj'].append(energy_kj)
 
     # ── production MD ─────────────────────────────────────────────────────────
@@ -1485,6 +1658,9 @@ class MartiniNonBondedForceModel:
             upper-triangle populated, matching NonBondedForceModel convention.
         """
         print(f"Running Martini production MD for {steps} steps...")
+        # Production is always unrestrained, also when an equilibration stage
+        # was skipped or run without releasing the restraints.
+        self._remove_position_restraints()
         self._create_new_simulation()
         self.simulation.context.setVelocitiesToTemperature(self.temperature)
 
@@ -1686,9 +1862,12 @@ class MartiniNonBondedForceModel:
         Pipeline:
           1. setup_system     — build multi-bead topology, solvate, add ions
           2. minimize_energy  — relax initial bead geometry
-          3. equilibrate_nvt  — thermal equilibration (NVT, barostat active)
+          3. equilibrate_nvt  — thermal equilibration (NVT, barostat off)
           4. equilibrate_npt  — box volume equilibration (NPT)
           5. run_production   — accumulate frame-averaged residue-level energies
+
+        With position_restraints, the backbone is held at the input structure
+        from step 2 and released during the last 100 ps of step 4.
 
         Args:
             npt_steps: NPT equilibration steps (default 25 000 = 250 ps).
@@ -1720,12 +1899,7 @@ class MartiniNonBondedForceModel:
         self.equilibrate_nvt(steps=nvt_steps)
 
         print("\n[Step 4/5] NPT equilibration...")
-        n_real_residues = int((~self._dummy_residue_mask).sum())
-        if n_real_residues < 50:
-            print(f"  Skipping NPT for small protein ({n_real_residues} residues < 50): "
-                  "pressure coupling is unstable at this scale.")
-        else:
-            self.equilibrate_npt(steps=npt_steps)
+        self.equilibrate_npt(steps=npt_steps)
 
         print("\n[Step 5/5] Production MD...")
         # Switch to the larger production timestep now that the system is

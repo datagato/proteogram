@@ -316,7 +316,8 @@ class ProteogramV2:
                  cg_method=None,
                  sidechain_completeness_cutoff=0.5,
                  elastic_network=None,
-                 production_ns=MARTINI_DEFAULT_PRODUCTION_NS):
+                 production_ns=MARTINI_DEFAULT_PRODUCTION_NS,
+                 position_restraints=None):
         """Initialize the ProteogramV2 instance.
 
         Args:
@@ -343,6 +344,11 @@ class ProteogramV2:
                 in ns, at 20 fs/step with an energy frame every 0.1 ns, so it
                 must be a positive multiple of 0.1. Defaults to 2 ns (100,000
                 steps); the energy maps plateau by about 2 ns.
+            position_restraints (bool | None, optional): Martini only. Whether
+                to restrain the backbone to the input structure during
+                minimization and equilibration (never production). None uses
+                MARTINI_USE_POSITION_RESTRAINTS from constants.py (on by
+                default).
 
         Raises:
             KeyError: If the specified chain_id is not found in the PDB file.
@@ -351,6 +357,7 @@ class ProteogramV2:
         self.pdb_path = pdb_path
         self.output_dir = output_dir
         self.elastic_network = elastic_network
+        self.position_restraints = position_restraints
         self.martini_production_steps = martini_production_steps(production_ns)
         parser = PDBParser()
         self.structure = parser.get_structure("protein_id", self.pdb_path)
@@ -456,6 +463,8 @@ class ProteogramV2:
             martini_kwargs = {}
             if self.elastic_network is not None:
                 martini_kwargs['elastic_network'] = self.elastic_network
+            if self.position_restraints is not None:
+                martini_kwargs['position_restraints'] = self.position_restraints
             model = MartiniNonBondedForceModel(
                 pdb_path=self.pdb_path,
                 output_dir=self.output_dir,

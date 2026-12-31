@@ -55,6 +55,14 @@ if __name__ == '__main__':
                              "network (on by default; see "
                              "MARTINI_USE_ELASTIC_NETWORK in constants.py). "
                              "Disulfide bridges are unaffected.")
+    parser.add_argument('--no_position_restraints',
+                        action='store_true',
+                        help="Martini only: do not restrain the backbone to "
+                             "the input structure during minimization and "
+                             "equilibration (on by default; see "
+                             "MARTINI_USE_POSITION_RESTRAINTS in constants.py). "
+                             "Use this to reproduce images made before the "
+                             "restraints were added.")
     parser.add_argument('--production_ns',
                         type=float,
                         default=2.0,
@@ -146,6 +154,7 @@ if __name__ == '__main__':
     else:
         cg_method = config.get('cg_method', None) or None
     elastic_network = False if args.no_elastic_network else None
+    position_restraints = False if args.no_position_restraints else None
     print(f'Limit file: {limit_file}\nStructures: {structures_dir}\n'
           f'Output: {proteograms_output_dir}\nMD: {cg_method or "atomistic"}')
     if cg_method == 'martini':
@@ -153,6 +162,9 @@ if __name__ == '__main__':
         print('Elastic network: '
               + ('off (--no_elastic_network)' if args.no_elastic_network
                  else 'default (constants.MARTINI_USE_ELASTIC_NETWORK)'))
+        print('Position restraints: '
+              + ('off (--no_position_restraints)' if args.no_position_restraints
+                 else 'default (constants.MARTINI_USE_POSITION_RESTRAINTS)'))
 
     # Only create proteograms for these structures in the input limit file
     limit_to_these_structs = []
@@ -250,7 +262,8 @@ if __name__ == '__main__':
                                       use_gpu=use_gpu,
                                       cg_method=cg_method,
                                       elastic_network=elastic_network,
-                                      production_ns=args.production_ns)
+                                      production_ns=args.production_ns,
+                                      position_restraints=position_restraints)
             
             # Skip chains that don't meet the sequence length cutoffs
             if not proteogram.is_valid_chain():

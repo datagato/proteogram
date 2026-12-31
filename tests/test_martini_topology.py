@@ -167,7 +167,7 @@ def test_ring_residue_terms():
 
 
 def _topology_with_positions(resnames, bb_pos_nm, sg_pos_nm=None, chains=None,
-                             dummy=None, elastic=True):
+                             dummy=None, elastic=True, gap=None):
     """_build_bonded_topology with explicit BB positions (nm) and SG positions."""
     beads, ranges, bb = [], [], []
     for ri, r in enumerate(resnames):
@@ -181,7 +181,8 @@ def _topology_with_positions(resnames, bb_pos_nm, sg_pos_nm=None, chains=None,
     seq = [(ch, i + 1) for i, ch in enumerate(chains)]
     topo = MartiniNonBondedForceModel._build_bonded_topology(
         resnames, ranges, bb, seq, ['C'] * len(resnames), beads,
-        residue_sg_nm=sg_pos_nm, is_dummy=dummy, elastic_network=elastic)
+        residue_sg_nm=sg_pos_nm, is_dummy=dummy, elastic_network=elastic,
+        gap_before=gap)
     return topo, bb, ranges
 
 
@@ -225,6 +226,36 @@ def test_elastic_network_cutoff_chains_and_dummies():
     # Off switch.
     topo, _, _ = _topology_with_positions(['ALA'] * 10, np.zeros((10, 3)), elastic=False)
     assert topo['n_elastic'] == 0 and not _elastic(topo)
+
+
+def test_chain_gaps_come_from_ca_distance():
+    # Å: bonded, bonded, gap, then another chain (never a gap).
+    ca = [np.array([x, 0.0, 0.0]) / 10 for x in (0.0, 3.8, 7.6, 14.0, 60.0)]
+    assert MartiniNonBondedForceModel._find_chain_gaps(list('AAAAB'), ca) == [
+        False, False, False, True, False]
+
+
+@pytest.mark.parametrize('spacing, elastic, tether', [
+    (0.35, True, False),   # ends 0.35 nm apart: linked by the elastic network
+    (0.35, False, True),
+    (2.0, True, True),     # ends beyond the elastic-network cutoff
+])
+def test_no_backbone_terms_across_a_gap(spacing, elastic, tether):
+    pos = np.zeros((10, 3))
+    pos[:, 0] = np.arange(10) * 0.35
+    pos[5:, 0] += spacing - 0.35
+    gap = [ri == 5 for ri in range(10)]
+    topo, bb, _ = _topology_with_positions(['GLY'] * 10, pos, elastic=elastic, gap=gap)
+
+    def crosses(beads):
+        return min(beads) < bb[5] <= max(beads)
+
+    assert not any(crosses(e) for e in topo['graph_edges'])
+    assert not any(crosses(a[:3]) for a in topo['angles'])
+    # Exactly one bond joins the two ends, at their input distance.
+    ends = [b for b in topo['bonds'] if b[:2] == (bb[4], bb[5])]
+    assert ends == [(bb[4], bb[5], pytest.approx(spacing), c.MARTINI_EN_FORCE_K)]
+    assert (len(topo['bonds']) - topo['n_elastic'] == 8 + tether)
 
 
 def test_disulfides_and_their_effect_on_elastic_network():

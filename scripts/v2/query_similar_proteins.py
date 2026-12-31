@@ -191,6 +191,11 @@ if __name__ == '__main__':
                              "'martini' uses the Martini 3-inspired CG model (faster); "
                              "'atomistic' forces full atomistic simulation. Defaults to "
                              "cg_method in config.yml, or atomistic if unset there.")
+    parser.add_argument('--no_position_restraints', action='store_true',
+                        help='Martini only: create the query proteogram without backbone '
+                             'position restraints during equilibration. Use this when the '
+                             'corpus embeddings come from proteograms made without them, '
+                             'which includes all made before the restraints were added.')
     parser.add_argument('--model_file', default=None,
                         help='Path to the model checkpoint used to embed the query '
                              'proteogram. Overrides model_file in config.yml.')
@@ -310,6 +315,7 @@ if __name__ == '__main__':
         sequence_len_upper_cutoff=seq_upper_cutoff,
         use_gpu=use_gpu,
         cg_method=cg_method,
+        position_restraints=False if args.no_position_restraints else None,
     )
 
     if not proteogram.is_valid_chain():

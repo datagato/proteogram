@@ -27,6 +27,9 @@
 #   PROD_NS=2          Martini production length in ns (--production_ns)
 #   EN=1               Martini backbone elastic network (0 = --no_elastic_network;
 #                      use a separate OUT, since ids with a PNG in OUT are skipped)
+#   POSRES=1           Martini backbone position restraints during minimization
+#                      and equilibration (0 = --no_position_restraints; use a
+#                      separate OUT, as for EN)
 #   STRUCTURES=../data/pdbstyle-2.08/
 #   CG_METHOD=martini  or atomistic
 #   LOGS=...           default: proteogram_logs/<basename of OUT>
@@ -37,6 +40,8 @@
 #   N=4 LIMIT=200 bash create_proteograms_batch.sh        # timing test
 #   EN=0 OUT=../data/cdhits_protein_lists/scope2.08_all_40_pdb_filtered_cg/proteograms_v2_md_noen \
 #     bash create_proteograms_batch.sh                    # no elastic network
+#   POSRES=0 IDS=failed.lst OUT=../data/failed_no_posres \
+#     bash create_proteograms_batch.sh                    # no position restraints
 #   N=16 nohup bash create_proteograms_batch.sh > proteogram_logs/batch.log 2>&1 &
 
 cd "$(dirname "$0")" || exit 1
@@ -46,6 +51,7 @@ OUT=${OUT:-$DATA/proteograms_v2_md}
 N=${N:-16}
 RAW=${RAW:-1}
 EN=${EN:-1}
+POSRES=${POSRES:-1}
 PROD_NS=${PROD_NS:-2}
 STRUCTURES=${STRUCTURES:-../data/pdbstyle-2.08/}
 CG_METHOD=${CG_METHOD:-martini}
@@ -97,6 +103,7 @@ ARGS=(--structures_dir "$STRUCTURES" --output_dir "$OUT" --cg_method "$CG_METHOD
       --production_ns "$PROD_NS")
 [ "$RAW" = 1 ] && ARGS+=(--save_raw_energies)
 [ "$EN" = 0 ] && ARGS+=(--no_elastic_network)
+[ "$POSRES" = 0 ] && ARGS+=(--no_position_restraints)
 start=$(date +%s)
 pids=()
 for part in $PARTS; do

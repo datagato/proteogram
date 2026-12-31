@@ -21,6 +21,7 @@ This document describes the Martini 3 coarse-grained (CG) pipeline for calculati
    - [Water Bead Placement](#water-bead-placement)
    - [Ion Placement](#ion-placement)
 6. [Simulation Pipeline](#simulation-pipeline)
+   - [Position Restraints](#position-restraints)
    - [Energy Minimization](#1-energy-minimization)
    - [NVT Equilibration](#2-nvt-equilibration)
    - [NPT Equilibration](#3-npt-equilibration)
@@ -208,6 +209,14 @@ Side-chain angles: BB–SC1–SC2 at 180°, k = 25 for LYS and ARG; BB–SC1–r
 - **Ring impropers**: one harmonic improper each for TYR (k = 50) and TRP (k = 100), at 180°, which stops the four-bead rings folding along their diagonal.
 - **TRP virtual site**: SC3 sits at the centre of mass of SC1, SC2, SC4 and SC5 (an OpenMM `LocalCoordinatesSite`); it is massless but interacts through LJ like any other bead.
 
+#### Chain gaps
+
+Many structures have missing residues. Consecutive residues whose Cα atoms are more than 0.45 nm apart are treated as a chain break: no backbone bond, angle or dihedral crosses it. The two ends are held at their input distance, by the elastic network if they are within its cutoff, or otherwise by one extra bond with the same force constant (700 kJ/(mol·nm²)).
+
+The test uses distance, not residue numbers, because numbering often jumps where the chain is continuous. In a sample of 5,151 SCOPe domains, 30% had a jump in numbering, and 18% of those jumps had no missing residues.
+
+Before December 30, 2026, every jump in numbering was bridged with dummy GLY beads on a straight line between the two ends. Straight lines start with 180° angles, where the coil angle potential is singular, and the beads overlapped each other or the protein. In a sample of domains with jumps, 21 of 60 failed in minimization or NVT; all 60 ran with chain breaks. `MartiniNonBondedForceModel(..., fill_gaps=True)` or `MARTINI_FILL_GAPS` restores the old behaviour.
+
 #### Elastic network and disulfide bridges
 
 Both follow martinize2's defaults and are on by default; turn them off with `MartiniNonBondedForceModel(..., elastic_network=False, disulfides=False)` or with `MARTINI_USE_ELASTIC_NETWORK` / `MARTINI_USE_DISULFIDES` in `constants.py`. For proteogram generation, `create_v2_proteograms.py --no_elastic_network` (or `EN=0` with `create_proteograms_batch.sh`) leaves out the elastic network; `ProteogramV2(..., elastic_network=False)` does the same from Python.
@@ -338,8 +347,36 @@ The selected W beads are replaced by ion particles; the remaining W beads stay i
 | Protein bead mass | 72 / 54 / 36 Da | Martini 3 regular / small / tiny beads |
 | W bead mass | 72 Da | ~4 × 18 Da |
 | Box padding | 1.2 nm | Solvent buffer on each face |
+| Position restraints | BB beads, 1000 kJ/(mol·nm²) | Minimization and equilibration only |
 
 > **State continuity**: bead positions are propagated between all pipeline stages. After each stage, `getState(enforcePeriodicBox=True)` is called to wrap positions back into the primary box before creating the next simulation object. After NPT equilibration, the equilibrated box vectors are explicitly propagated back to the topology, system defaults, and `_box_lengths` so that the production simulation starts with the correct box geometry.
+
+---
+
+### Position Restraints
+
+**Purpose**: Keep the protein at its input structure while the solvent and box relax around it.
+
+Each backbone bead is tied to its position in the input structure by a harmonic restraint:
+
+$$E = \tfrac{1}{2} k \, |\mathbf{r} - \mathbf{r}_0|^2, \qquad k = 1000 \text{ kJ/(mol·nm²)}$$
+
+| Stage | Restraints |
+|---|---|
+| Minimization | on |
+| NVT equilibration | on |
+| NPT equilibration | on for the first 150 ps, off for the last 100 ps |
+| Production | removed from the system |
+
+- **Release**: the unrestrained end of equilibration lets the protein relax before energies are collected. In a stage shorter than 200 ps, the release takes half of it.
+- **Reference**: the input structure, not the minimized one. Unrestrained minimization alone moved the backbone 2.6 Å (ubiquitin) and 1.8 Å (T4 lysozyme) RMSD from the input, against 0.5 and 0.4 Å with restraints.
+- **Box relaxation**: the reference positions stay fixed while the barostat changes the box. In the same two proteins the volume shrank slightly more slowly but reached the same value within the 250 ps of NPT.
+- **Beads left out**: the TRP virtual site, and dummy gap beads if `fill_gaps` is on. Side-chain beads are restrained only with `restrain_sidechains=True`.
+- **Logged energies**: potential energies reported while the restraints are on include the restraint energy.
+
+Restraints are on by default. Turn them off with `create_v2_proteograms.py --no_position_restraints`, `POSRES=0` with `create_proteograms_batch.sh`, or `position_restraints=False` in `ProteogramV2` or `MartiniNonBondedForceModel`. The force constant is the `restraint_k` argument of `MartiniNonBondedForceModel`. The defaults are the `MARTINI_POSRES_*` and `MARTINI_USE_POSITION_RESTRAINTS` constants in `constants.py`.
+
+> Images made before December 30, 2026 were made without restraints. Whether restraints change the final maps or retrieval has not been established, so do not mix the two in one corpus. When querying a corpus made without them, use `query_similar_proteins.py --no_position_restraints`.
 
 ---
 
@@ -380,6 +417,8 @@ Velocities are initialised from a Maxwell-Boltzmann distribution at 310 K. The b
 | Pressure | 1.0 bar |
 | Temperature | 310.15 K |
 | Reporting interval | 2,500 steps (25 ps) with volume output |
+
+NPT runs for proteins of every size. Until December 30, 2026 it was skipped for proteins under 50 residues, whose box then shrank to its equilibrium volume (by about 15–30%) at the start of production instead.
 
 After NPT equilibration, the converged box vectors are **propagated back** to the OpenMM topology, system defaults, and the internal `_box_lengths` array. Without this propagation, the subsequent production simulation is created with the original (over-large) box while bead positions correspond to the compressed NPT box — this creates extreme local density at one corner and immediately produces NaN.
 
@@ -581,12 +620,13 @@ Martini energies are larger in absolute magnitude than atomistic energies on a p
 #### Setup summary printed by `setup_system()`
 
 ```
-  Inserted 8 dummy GLY bead(s) to bridge backbone gaps
+  Chain breaks: <n> (missing residues)
   Secondary structure: <n> helix, <n> extended, <n> coil/turn/bend residues
   Solvation box: 5.90 × 6.49 × 5.75 nm  (220.2 nm³)
   Placed 1172 W beads (280 removed for clashes with protein)
   Net protein charge = -5  →  neutralization: 5 Na⁺, 0 Cl⁻
   NaCl (0.15 M, 20 pairs): 25 Na⁺ total, 20 Cl⁻ total  [system net charge = +0]
+  Position restraints: <n> BB beads, k = 1000 kJ/(mol·nm²)
 Martini CG system: 168 residues, 378 protein beads + 1127 W + 25 Na⁺ + 20 Cl⁻ = 1550 total; ...
 ```
 
@@ -680,13 +720,7 @@ The model follows martinize2's default martini3001 topology, with these differen
 
 ### Equilibration protocol refinements
 
-The current equilibration protocol prioritises throughput and relies on a disabled barostat during NVT plus Langevin friction for stability. Two refinements, both common in canonical Martini and all-atom workflows, are worth exploring:
-
-- **Less aggressive equilibration timestep.** Equilibration currently runs at 10 fs — already production-scale for the Martini W-model. More conservative protocols equilibrate at a smaller step (e.g. 2–5 fs) while the system is still settling, then ramp up to the 20 fs production timestep. A smaller equilibration step would reduce the risk of large-force instabilities on the initially under-dense solvation grid and could allow the barostat to be enabled earlier (or the NVT stage to be shortened), at the cost of some wall-clock time. Worth benchmarking whether it improves robustness on difficult (large, highly charged, or poorly packed) inputs without materially slowing the pipeline.
-
-- **Position restraints on the solute during equilibration.** The current pipeline has no position-restraint stage; the protein beads are free to move throughout NVT and NPT. The more standard approach restrains solute (BB, and optionally SC) bead positions with a harmonic potential during equilibration, letting solvent and box relax around a fixed protein before releasing the restraints for production. This decouples solvent/density equilibration from protein relaxation, further reduces the chance of NaN blow-ups, and better preserves the input structure through the density-equilibration phase. This could be implemented as an optional `CustomExternalForce` restraint added during `setup_system()` and removed (or its force constant ramped to zero) before production.
-
-Both changes trade a modest amount of speed for a more conservative, widely-validated equilibration path, and would make the pipeline more forgiving on structures where the current aggressive protocol occasionally requires retries.
+- **Less aggressive equilibration timestep.** Equilibration currently runs at 10 fs. More conservative protocols start at a smaller step (e.g. 2–5 fs) while the system is still settling, then ramp up to the 20 fs production timestep. In a first check on ubiquitin (76 residues) and T4 lysozyme (164 residues), 5 fs gave the same equilibrated volume and backbone drift as 10 fs, and neither failed. It still needs testing on difficult inputs (large, highly charged or poorly packed). Stage lengths are set in steps, so the step counts must be raised along with a smaller timestep to keep the same simulated time.
 
 ---
 
