@@ -366,6 +366,24 @@ you accept 84%. The shipped `nprobe` default is deliberately conservative
 (1.9x, 99.1% recall); [docs/faiss_search.md](docs/faiss_search.md) has the full
 speed/recall sweep and how to tune it.
 
+##### Explaining a similarity score (optional)
+
+Three scripts show what drives the similarity between two proteograms. Run them from `scripts/v2/`; model and proteogram paths come from `config.yml`:
+
+```bash
+# Where: Grad-CAM heatmap for one query -> target pair
+python explain_similarity.py --query <query>.png --target <target>.png --output_dir gradcam_output
+
+# Which channel: per-channel attribution and exact channel Shapley values
+# (pairs.tsv: query_id <tab> target_id, no header)
+python explain_energy_channels.py --pairs_file pairs.tsv --output_dir energy_explanations
+
+# Whether to trust the maps: deletion/insertion curves against a random ordering
+python validate_attribution_faithfulness.py --pairs_file pairs.tsv --output_dir faithfulness
+```
+
+They need a CNN or ResNet18 checkpoint; ViT is not supported. See [Energy-Decomposed Grad-CAM](docs/energy_decomposed_gradcam.md) for the methods, how to read the outputs and sample results, and the [`lj_fix` attribution report](docs/results/attribution_lj_fix/README.md) for a run on coarse-grained proteograms.
+
 ---
 
 #### Step 5 — Run GTalign, USalign, and Foldseek (for comparison)
@@ -554,6 +572,9 @@ The `v1` and `v2` subfolders have their own `config.yml` (copy from the correspo
 | `v2/train_multiple_models_randomized_eval.py` | **Current trainer.** Train ResNet18/ConvNet/ViT-B/16 with a reproducible seeded train/val/**test** split from a single directory; writes a self-describing checkpoint (grid/resize/cutoff in `meta`). Supports classification (`ce`/`focal`) and retrieval (`triplet_hierarchy`) losses | `training_data_dir`, `model_file_prefix`, `pretrained` | `--data_dir/-d`, `--model/-m` (`cnn`\|`resnet18`\|`vit`), `--epochs/-e`, `--batch_size/-b`, `--lr/-l`, `--pretrained/--no-pretrained`, `--seed`, `--max_image_size`, `--input_size`, `--resize`, `--level`, `--min_class_size`, `--loss` (`ce`\|`focal`\|`triplet_hierarchy`), `--patience`, `--val_size`, `--test_size`, `--save_test_list/--no-save_test_list`, `--save_train_list`, `--test_list`, `--exclude_classes/-x`, `--tsv_file/-t`, `--overwrite/-o`, `--verbose/-v` (plus `--triplet_*`, `--focal_gamma`, `--embed_dim` for the respective losses) |
 | `v2/train_multiple_models.py` | Legacy trainer (manual `train/`/`eval/` split, no self-describing meta). Prefer the randomized-eval trainer above for new models | `training_data_dir`, `num_epochs`, `learning_rate`, `batch_size`, `scope_level`, `model_file_prefix` | `--data_dir/-d` (overrides `training_data_dir`), `--epochs/-e`, `--batch_size/-b`, `--lr/-l`, `--model/-m` (`cnn`\|`resnet18`), `--level` (`class`\|`fold`\|`superfamily`\|`family`, default: `class`), `--tsv_file/-t`, `--patience`, `--val_size`, `--exclude_classes/-x`, `--overwrite/-o`, `--resize`, `--verbose/-v` |
 | `v2/evaluate_methods_v2.py` | Evaluate proteogram approach vs GTalign, USalign, and Foldseek | `top_k`, `scope_eval_set`, `proteogram_sim_results`, `gtalign_results_dir`, `usalign_results`, `foldseek_results` (optional), `search_images_dir`, `save_bad_searches_dir`, `save_good_searches_dir`, `scope_cla_file`, `scope_des_file`, `scope_hie_file` | `--overwrite`, `--exclude_classes/-x`, `--bootstrap`, `--n_boot` (default 10000), `--boot_seed` (default 0) |
+| `v2/explain_similarity.py` | Grad-CAM maps showing which proteogram regions drive a query→target similarity, for one pair or in batch (see [docs/energy_decomposed_gradcam.md](docs/energy_decomposed_gradcam.md)) | `model_file`; batch mode also uses `embed_file`, `proteograms_for_sim_dir`, `proteogram_sim_results` | `--query/-q`, `--target/-t`, `--query_seq`, `--batch`, `--top_k` (default 1), `--n_worst`, `--output_dir/-o` |
+| `v2/explain_energy_channels.py` | Per-channel (attractive / repulsive / distance-hydrophobicity) attribution figures and exact channel Shapley values, for listed pairs or pairs auto-selected from USalign results | `model_file`, `proteograms_for_sim_dir`, `usalign_results` (`--auto` only) | `--pairs_file` or `--auto` (needs `--annotations_tsv`), `--config`, `--model_file/-m`, `--proteograms_dir/-p`, `--usalign_results`, `--annotations_tsv`, `--top_k_auto` (default 5), `--output_dir/-o`, `--save_npy`, `--no_shapley`, `--device` |
+| `v2/validate_attribution_faithfulness.py` | Deletion/insertion curves testing whether Grad-CAM, Grad × Input and residue Shapley reflect what the model relies on, against a random ordering | `model_file`, `proteograms_for_sim_dir`, `usalign_results` (`--auto` only) | `--pairs_file` or `--auto` (needs `--annotations_tsv`), `--config`, `--model_file/-m`, `--proteograms_dir/-p`, `--usalign_results`, `--annotations_tsv`, `--top_k_auto` (default 5), `--granularity` (`residue`\|`pixel`), `--n_steps` (default 20), `--shapley_permutations` (default 3), `--no_shapley`, `--seed` (default 0), `--output_dir/-o`, `--device` |
 | `v2/create_scope_annotation_file.py` | Generate an annotation lookup file (SCOPe pipeline) from SCOPe-named structures, with GO terms | `limit_file`, `scope_structures_dir`, `annot_file`, `fasta_style_file`, `scope_cla_file`, `scope_des_file`, `scope_hie_file`, `go_obo_file`, `goslim_obo_file` | None |
 | `v2/create_pdb_annotation_file.py` | Generate an annotation lookup file (PDB pipeline, no SCOPe) from per-chain monomer PDBs, with GO terms | `pdb_monomers_dir`, `annot_file`, `fasta_style_file`, `limit_file`, `go_obo_file`, `goslim_obo_file` | None |
 | `v2/create_balanced_scope_train_eval_lists.py` | Create balanced train/eval splits from CD-HIT clustered results | None | `--lst-file/-l`, `--lookup-tsv/-t`, `--class-column/-c`, `--id-column/-i`, `--n-per-class/-n`, `--eval-fraction/-e`, `--no-eval`, `--train-output`, `--eval-output`, `--split-train`, `--split-eval`, `--exclude-classes`, `--seed/-s` |
