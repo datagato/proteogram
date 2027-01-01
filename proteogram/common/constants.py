@@ -558,12 +558,19 @@ MARTINI_RESIDUES = {
 MARTINI_DSSP_TO_SS = {'H': 'H', 'G': 'H', 'I': 'H', 'E': 'E', 'B': 'E',
                       'T': 'T', 'S': 'S'}
 
-# BB–BB bonds. Harmonic for coil/turn/bend/sheet. Constraints when either
-# residue is helical: 0.310 nm when both are, 0.330 nm when only one is.
+# BB–BB bonds, all harmonic. When either residue is helical the bond is stiff:
+# 0.310 nm when both are, 0.330 nm when only one is. martini3001 makes these
+# helical bonds constraints. Here they are not, because they would form chains
+# that branch at ALA, VAL, ILE and THR (whose BB–SC1 is also a constraint).
+# OpenMM's iterative constraint solver (CCMA) can diverge on such a branch when
+# the backbone straightens there, without reporting it, and the run then fails
+# with NaN coordinates. k = 30,000 lets the length vary by about 0.009 nm
+# (sqrt(kT/k)) and is stable at the 20 fs production step.
 MARTINI_BB_BB_R0          = 0.350    # nm
 MARTINI_BB_BB_K           = 4000.0   # kJ/(mol·nm²)
-MARTINI_BB_BB_HELIX_R0    = 0.310    # nm, constraint
-MARTINI_BB_BB_HELIX_MIX_R0 = 0.330   # nm, constraint
+MARTINI_BB_BB_HELIX_R0    = 0.310    # nm, both helical
+MARTINI_BB_BB_HELIX_MIX_R0 = 0.330   # nm, one helical
+MARTINI_BB_BB_HELIX_K     = 30000.0  # kJ/(mol·nm²)
 
 # BB–BB–BB angles: (form, theta0_deg, k_kJ_per_mol) per residue SS class, for
 # non-PRO and PRO residues. form 'reb' is restricted bending (GROMACS type 10),

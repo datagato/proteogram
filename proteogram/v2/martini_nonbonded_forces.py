@@ -120,6 +120,7 @@ from ..common.constants import (
     MARTINI_BB_BB_K              as _BB_BB_K,
     MARTINI_BB_BB_HELIX_R0       as _BB_BB_HELIX_R0,
     MARTINI_BB_BB_HELIX_MIX_R0   as _BB_BB_HELIX_MIX_R0,
+    MARTINI_BB_BB_HELIX_K        as _BB_BB_HELIX_K,
     MARTINI_BBB_ANGLES           as _BBB_ANGLES,
     MARTINI_BBB_HELIX_PRO_MIDDLE as _BBB_HELIX_PRO_MIDDLE,
     MARTINI_BB_HELIX_DIHEDRAL    as _BB_HELIX_DIHEDRAL,
@@ -947,8 +948,10 @@ class MartiniNonBondedForceModel:
         Backbone terms depend on the Martini secondary-structure class of each
         residue (15-links_M3.ff):
 
-          BB–BB          harmonic 0.350 nm / k 4000, or a constraint when
-                         either residue is helical (0.310 nm both, 0.330 one)
+          BB–BB          harmonic 0.350 nm / k 4000, or k 30,000 when either
+                         residue is helical (0.310 nm both, 0.330 one).
+                         martini3001 constrains the helical ones; see
+                         MARTINI_BB_BB_HELIX_K for why they are bonds here
           BB–BB–BB       each residue proposes its class's (form, θ0, k); the
                          lowest k wins, then the lowest θ0; a helical PRO at
                          the middle overrides
@@ -1038,9 +1041,9 @@ class MartiniNonBondedForceModel:
                 continue
             hi_a, hi_b = ss_classes[ri] == 'H', ss_classes[ri + 1] == 'H'
             if hi_a and hi_b:
-                constraints.append((bb[ri], bb[ri + 1], _BB_BB_HELIX_R0))
+                bonds.append((bb[ri], bb[ri + 1], _BB_BB_HELIX_R0, _BB_BB_HELIX_K))
             elif hi_a or hi_b:
-                constraints.append((bb[ri], bb[ri + 1], _BB_BB_HELIX_MIX_R0))
+                bonds.append((bb[ri], bb[ri + 1], _BB_BB_HELIX_MIX_R0, _BB_BB_HELIX_K))
             else:
                 bonds.append((bb[ri], bb[ri + 1], _BB_BB_R0, _BB_BB_K))
             graph_edges.append((bb[ri], bb[ri + 1]))

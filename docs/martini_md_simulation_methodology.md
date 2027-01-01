@@ -178,8 +178,10 @@ BB–SC and SC–SC bonds have residue-specific lengths (0.27–0.47 nm) and for
 | Residues | Term | $r_0$ (nm) | $k_b$ (kJ/(mol·nm²)) |
 |---|---|---|---|
 | Neither helical | Harmonic bond | 0.350 | 4000 |
-| Both helical | Constraint | 0.310 | — |
-| One helical | Constraint | 0.330 | — |
+| Both helical | Harmonic bond | 0.310 | 30,000 |
+| One helical | Harmonic bond | 0.330 | 30,000 |
+
+martini3001 makes the helical bonds constraints. Here they are stiff bonds, because the constraints would form chains that branch at ALA, VAL, ILE and THR, whose BB–SC1 is also a constraint. OpenMM solves coupled constraints iteratively and does not report when the iteration diverges, which happens when the backbone straightens at such a branch. The run then fails with "Particle coordinate is NaN". At k = 30,000 the bond length varies by about 0.009 nm. Outside the aromatic rings, no two constraints share a bead.
 
 Extended regions get short elastic bonds inside every run of four consecutive E residues: BB(i)–BB(i+2) and BB(i+1)–BB(i+3) at 0.640 nm, and BB(i)–BB(i+3) at 0.970 nm, all with k = 2500 kJ/(mol·nm²).
 
@@ -704,6 +706,7 @@ The model follows martinize2's default martini3001 topology, with these differen
 
 - **Uncharged termini**: martinize2 charges the N- and C-terminal backbone beads by default; here they stay neutral P2/SP1/SP2 beads.
 - **No Gō model or side-chain "scFix" corrections**: the elastic network is used instead of GoMartini, and the optional martinize2 `-scfix` side-chain angle/dihedral corrections are not added.
+- **Helical BB–BB bonds are stiff bonds**, not constraints, to keep the constraint solver stable (see [Backbone bonds](#backbone-bonds-bbbb)).
 - **Elastic-network pairs keep their nonbonded interactions**: martini3001 would exclude them (see above).
 - **Exclusions**: martini3001 proteins use `nrexcl = 1` (only directly bonded pairs). This model also excludes 1-3 pairs, which removes BB(i)–BB(i+2) and similar pairs from the nonbonded forces and the energy maps.
 - **Secondary structure needs DSSP**: without `mkdssp` installed, every residue is treated as coil.

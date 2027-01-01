@@ -126,10 +126,9 @@ def test_backbone_rules_by_secondary_structure():
     res = ['ALA'] * 8
     ss = ['H', 'H', 'H', 'H', 'C', 'E', 'E', 'E']
     topo, bb, _ = _topology(res, ss)
-    cons = {(i, j): d for i, j, d in topo['constraints']}
     bonds = {(i, j): (r0, k) for i, j, r0, k in topo['bonds']}
-    assert cons[(bb[0], bb[1])] == 0.310          # helix–helix
-    assert cons[(bb[3], bb[4])] == 0.330          # helix–coil
+    assert bonds[(bb[0], bb[1])] == (0.310, 30000.0)   # helix–helix
+    assert bonds[(bb[3], bb[4])] == (0.330, 30000.0)   # helix–coil
     assert bonds[(bb[4], bb[5])] == (0.350, 4000.0)
     assert _bbb(topo, bb, 1) == ('cos', 96.0, 700.0)   # all helical
     assert _bbb(topo, bb, 3) == ('reb', 127.0, 20.0)   # helix + coil → lowest k
@@ -137,6 +136,21 @@ def test_backbone_rules_by_secondary_structure():
     # One helix dihedral (residues 0–3), no sheet window of four.
     assert [(d[0], d[3]) for d in topo['dihedrals']] == [(bb[0], bb[3])]
     assert not any(r0 in (0.640, 0.970) for _, _, r0, _ in topo['bonds'])
+
+
+def test_constraints_share_no_bead_outside_rings():
+    """Coupled constraints can make OpenMM's solver diverge (NaN coordinates).
+
+    A helix of VAL/ILE/THR/ALA would branch at every residue if the BB–BB
+    bonds were constraints too.
+    """
+    res = ['ASN', 'GLU', 'ASN', 'VAL', 'THR', 'ILE', 'ALA', 'PHE', 'TRP']
+    topo, _, beads = _topology(res, ['H'] * len(res))
+    rings = {'HIS', 'PHE', 'TYR', 'TRP'}
+    ends = [b for i, j, _ in topo['constraints'] for b in (i, j)
+            if res[beads[b]['residue_idx']] not in rings]
+    assert len(ends) == 2 * 4                 # BB–SC1 of VAL, THR, ILE and ALA
+    assert len(ends) == len(set(ends))
 
 
 def test_helical_proline_and_sheet_elastic_bonds():
