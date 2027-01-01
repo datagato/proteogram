@@ -99,7 +99,7 @@ def test_residue_topologies_reference_their_own_beads():
             assert site in labels and set(parents) <= labels
 
 
-def _topology(resnames, ss):
+def _topology(resnames, ss, bb_pos_nm=None):
     """Run _build_bonded_topology on a single chain of the given residues."""
     beads, ranges, bb = [], [], []
     for ri, r in enumerate(resnames):
@@ -109,6 +109,8 @@ def _topology(resnames, ss):
                           'bead_label': label, 'charge': q})
         ranges.append((lo, len(beads)))
         bb.append(lo)
+        if bb_pos_nm is not None:
+            beads[lo]['pos_nm'] = bb_pos_nm[ri]
     seq = [('A', i + 1) for i in range(len(resnames))]
     topo = MartiniNonBondedForceModel._build_bonded_topology(
         resnames, ranges, bb, seq, ss, beads)
@@ -120,6 +122,30 @@ def _bbb(topo, bb, middle):
         if (i, j, k) == (bb[middle - 1], bb[middle], bb[middle + 1]):
             return form, theta, kk
     raise AssertionError('angle not found')
+
+
+def _four_beads(phi_deg):
+    """Four points with bond angles of 90° and the given dihedral."""
+    phi = np.radians(phi_deg)
+    return [np.array(p) for p in (
+        (1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0),
+        (np.cos(phi), np.sin(phi), 1.0))]
+
+
+def test_helical_turn_sign_and_range():
+    # phi0 = -120° puts the minimum of k(1 + cos(phi - phi0)) at +60°.
+    turn = MartiniNonBondedForceModel._is_helical_turn
+    assert turn(_four_beads(60)) and turn(_four_beads(50)) and turn(_four_beads(140))
+    assert not any(turn(_four_beads(phi)) for phi in (-140, -40, 180))
+    assert turn([None] * 4)   # no positions: keep the dihedral
+
+
+@pytest.mark.parametrize('phi, n_dihedrals', [(50, 1), (-140, 0)])
+def test_helix_dihedral_is_skipped_where_the_input_is_kinked(phi, n_dihedrals):
+    res = ['LEU', 'VAL', 'GLY', 'LYS']
+    topo, bb, _ = _topology(res, ['H'] * 4, bb_pos_nm=_four_beads(phi))
+    assert len(topo['dihedrals']) == n_dihedrals
+    assert _bbb(topo, bb, 1) == ('cos', 96.0, 700.0)   # other helix terms stay
 
 
 def test_backbone_rules_by_secondary_structure():

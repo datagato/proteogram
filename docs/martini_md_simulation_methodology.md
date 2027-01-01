@@ -207,7 +207,7 @@ Side-chain angles: BB–SC1–SC2 at 180°, k = 25 for LYS and ARG; BB–SC1–r
 
 #### Dihedrals and virtual site
 
-- **Helix dihedrals**: BB–BB–BB–BB proper dihedrals where all four residues are helical, $U = k(1 + \cos(\phi - \phi_0))$ with $\phi_0 = -120°$, k = 400 kJ/mol, multiplicity 1.
+- **Helix dihedrals**: BB–BB–BB–BB proper dihedrals where all four residues are helical, $U = k(1 + \cos(\phi - \phi_0))$ with $\phi_0 = -120°$, k = 400 kJ/mol, multiplicity 1. The dihedral is left out where the input structure is not helical there (its dihedral is more than 90° from the 60° minimum). This happens where DSSP labels two helices that meet at a kink, usually a glycine, as one. Keeping it forces the backbone through a straight angle, which stalls minimization and ends in NaN.
 - **Ring impropers**: one harmonic improper each for TYR (k = 50) and TRP (k = 100), at 180°, which stops the four-bead rings folding along their diagonal.
 - **TRP virtual site**: SC3 sits at the centre of mass of SC1, SC2, SC4 and SC5 (an OpenMM `LocalCoordinatesSite`); it is massless but interacts through LJ like any other bead.
 
@@ -705,6 +705,7 @@ These terms ensure that:
 The model follows martinize2's default martini3001 topology, with these differences:
 
 - **Uncharged termini**: martinize2 charges the N- and C-terminal backbone beads by default; here they stay neutral P2/SP1/SP2 beads.
+- **No helix dihedral at kinks**: martini3001 adds the helix dihedral to any four consecutive helical residues. Here it is skipped where the input structure does not twist like a helix.
 - **No Gō model or side-chain "scFix" corrections**: the elastic network is used instead of GoMartini, and the optional martinize2 `-scfix` side-chain angle/dihedral corrections are not added.
 - **Helical BB–BB bonds are stiff bonds**, not constraints, to keep the constraint solver stable (see [Backbone bonds](#backbone-bonds-bbbb)).
 - **Elastic-network pairs keep their nonbonded interactions**: martini3001 would exclude them (see above).

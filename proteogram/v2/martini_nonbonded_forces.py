@@ -857,6 +857,25 @@ class MartiniNonBondedForceModel:
             for ri in range(len(chain_ids))
         ]
 
+    @staticmethod
+    def _is_helical_turn(bb_nm: list) -> bool:
+        """Whether four consecutive BB beads twist like a helix in the input.
+
+        True if their dihedral is within 90° of the helix-dihedral minimum
+        (φ0 + 180° = 60°), or if any position is missing. DSSP labels two
+        helices that meet at a kink (usually a GLY) as one helix. The dihedral
+        term is strong enough to force such a kink through a straight backbone
+        angle, where the dihedral is undefined and the run ends in NaN.
+        """
+        if any(p is None for p in bb_nm):
+            return True
+        a, b, c, d = (np.asarray(p, dtype=float) for p in bb_nm)
+        u, v, w = b - a, c - b, d - c
+        n1, n2 = np.cross(u, v), np.cross(v, w)
+        phi = np.arctan2(np.linalg.norm(v) * np.dot(u, n2), np.dot(n1, n2))
+        phi_min = np.radians(_BB_HELIX_DIHEDRAL[0] + 180.0)
+        return bool(np.cos(phi - phi_min) > 0.0)
+
     # ── position restraints ───────────────────────────────────────────────────
 
     def _restrained_bead_indices(self) -> np.ndarray:
@@ -955,7 +974,8 @@ class MartiniNonBondedForceModel:
           BB–BB–BB       each residue proposes its class's (form, θ0, k); the
                          lowest k wins, then the lowest θ0; a helical PRO at
                          the middle overrides
-          BB×4 dihedral  φ0 −120°, k 400, n 1 where all four are helical
+          BB×4 dihedral  φ0 −120°, k 400, n 1 where all four are helical and
+                         the input twists like a helix (_is_helical_turn)
           sheet elastic  BB(i)–BB(i+2), BB(i)–BB(i+3) bonds inside every run
                          of four consecutive extended residues
 
@@ -1066,7 +1086,8 @@ class MartiniNonBondedForceModel:
             if not same_chain(ri, 4):
                 continue
             window = ss_classes[ri:ri + 4]
-            if all(c == 'H' for c in window):
+            if all(c == 'H' for c in window) and MartiniNonBondedForceModel._is_helical_turn(
+                    [beads_data[bb[ri + k]].get('pos_nm') for k in range(4)]):
                 dihedrals.append((bb[ri], bb[ri + 1], bb[ri + 2], bb[ri + 3],
                                   phi0, k_dih, n_dih))
             if all(c == 'E' for c in window):
