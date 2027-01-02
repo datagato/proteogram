@@ -10,6 +10,8 @@ msa/
 config/
 tmp/
 config.yml
+train_logs/
+eval_logs/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

@@ -191,6 +191,11 @@ if __name__ == '__main__':
                              "'martini' uses the Martini 3-inspired CG model (faster); "
                              "'atomistic' forces full atomistic simulation. Defaults to "
                              "cg_method in config.yml, or atomistic if unset there.")
+    parser.add_argument('--no_position_restraints', action='store_true',
+                        help='Martini only: create the query proteogram without backbone '
+                             'position restraints during equilibration. Use this when the '
+                             'corpus embeddings come from proteograms made without them, '
+                             'which includes all made before the restraints were added.')
     parser.add_argument('--model_file', default=None,
                         help='Path to the model checkpoint used to embed the query '
                              'proteogram. Overrides model_file in config.yml.')
@@ -310,6 +315,7 @@ if __name__ == '__main__':
         sequence_len_upper_cutoff=seq_upper_cutoff,
         use_gpu=use_gpu,
         cg_method=cg_method,
+        position_restraints=False if args.no_position_restraints else None,
     )
 
     if not proteogram.is_valid_chain():
@@ -318,7 +324,14 @@ if __name__ == '__main__':
             f'outside allowed range [{proteogram.sequence_len_lower_cutoff}, '
             f'{proteogram.sequence_len_upper_cutoff}].')
 
-    final_data, err = proteogram.calculate_proteogram(subtract_solvent_energies=True)
+    # Scale the energy channels as the model's training images were: a fixed
+    # corpus-wide scale if the checkpoint records one (rescale_energy_channels.py),
+    # otherwise the per-image default.
+    energy_scaling = ckpt_meta.get('energy_scaling')
+    if energy_scaling:
+        print(f"Energy scaling from checkpoint: {energy_scaling['scheme']}")
+    final_data, err = proteogram.calculate_proteogram(subtract_solvent_energies=True,
+                                                      energy_scaling=energy_scaling)
     timings['Proteogram creation (MD + maps)'] = perf_counter() - _t0
     if err:
         print(f'Warning during proteogram calculation: {err}')

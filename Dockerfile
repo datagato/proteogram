@@ -40,6 +40,13 @@ ENV PATH="/opt/venv/bin:$PATH"
 ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 
+# mkdssp (DSSP): secondary structure for the Martini CG backbone terms, called
+# through Bio.PDB.DSSP. Without it every residue is treated as coil.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    dssp \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdssp --version
+
 # Copy venv from builder
 COPY --from=builder /opt/venv /opt/venv
 

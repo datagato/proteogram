@@ -1,36 +1,132 @@
 """
-This script trains a CNN on the Proteogram dataset, with options for architecture (from-scratch ConvNet, pretrained ResNet18, or pretrained ViT-B/16), hyperparameters (epochs, batch size, learning rate), and logging.  It includes early stopping based on validation loss, and saves the best model weights to disk.  The training and validation loss curves are plotted and saved to a file.  After training, the model is evaluated on a held-out test set, with per-class accuracies and a classification report printed to the console.
+Train a model on SCOPe proteograms whose features are used for structure search.
 
-Requires a GPU for reasonable training time, especially for ResNet18 and ViT-B/16.  For reproducibility, a random seed controls the train/val/test split and all stochastic operations.
+The network is a pretrained ResNet18 (recommended), a from-scratch ConvNet, or a
+pretrained ViT-B/16. It is trained either to classify one SCOPe --level with
+cross-entropy (optionally with auxiliary heads for coarser levels), or directly as a
+retrieval embedding with a hierarchy-aware triplet loss. For CE models, search uses
+the 512-d pooled feature before the classification head (see
+proteogram/v2/image_similarity.py), compared by cosine similarity.
 
-Data location and other parameters can be configured via command-line arguments or a config.yml file.  Command-line arguments take precedence over config.yml. The Proteogram dataset should be prepared in advance using the create_v2_proteograms.py script. The root directory ("training_data_dir" in config.yml) should contain all proteogram images in a flat layout (no train/eval subdirectories). A random seed (--seed) is used to reproducibly split images into train, validation, and held-out test sets. An annotation TSV file is also required, which should be specified via the --tsv_file argument or included in config.yml as "tsv_file".  The model weights will be saved to the path specified by "cnn_model_file_prefix" in config.yml, with a suffix indicating the architecture and hyperparameters.
+Requires a GPU for reasonable training time. --seed controls the split (when not
+given by lists) and all stochastic operations. Command-line arguments take
+precedence over config.yml (training_data_dir, num_epochs, learning_rate,
+batch_size, model_file_prefix). Proteograms come from create_v2_proteograms.py, in
+a flat directory (--data_dir); labels come from the annotation TSV (--tsv_file).
+SCOPe: https://scop.berkeley.edu
 
-Note on --model vit: ViT-B/16 uses fixed, learned positional embeddings sized for a 224x224 input split into 16x16 patches, unlike the CNN/ResNet18 paths which can train on padded, variable-size proteograms. Selecting --model vit therefore always forces --resize (never pad) and overrides --max_image_size to 224, regardless of what was passed on the command line.
+Recommended workflow (leakage-screened, held-out families)
+----------------------------------------------------------
+1. Build the split with scripts/utilities/create_heldout_family_list.py
+   --clean_split [--ood_level superfamily]. It writes whole-family val and test
+   lists, train lists per minimum training count (..._min_train<N>.lst), and, with
+   --ood_level, a novel-superfamily list and a combined evaluation corpus. No
+   protein pair with BLAST E <= 1e-3 crosses the split.
+2. Train with all three lists: --train_list, --val_list and --test_list (the
+   novel-family test list, not the evaluation corpus: every val/test label must
+   have training proteins). Only listed proteins are loaded, the lists define the
+   label set, --min_class_size is ignored, and file names carry min_train<N>.
+3. Choose settings on validation only (scripts/v2/tune_min_train20.sh runs a grid
+   and ranks it), then evaluate the chosen model once on the test corpus with
+   evaluate_methods_v2.py.
 
-Here is more information about the SCOPe dataset: https://scop.berkeley.edu
+Without --train_list the script splits the eligible proteograms itself: a
+stratified random split by --test_size/--val_size, or the remainder after a fixed
+--test_list and/or --val_list. Listed proteins removed by the current filters
+(--max_image_size, --min_class_size, ...) are reported and dropped, so keep the
+filters of the run that wrote a list to reproduce it exactly.
 
-Note on --loss: three loss functions are available. 'ce' (default) is cross-entropy
-with label smoothing, trained against a single --level (class/fold/superfamily/family).
-'focal' is focal loss (--focal_gamma controls the focusing strength; gamma=0 reduces to
-plain cross-entropy), useful when classes at the chosen --level are imbalanced or
-dominated by easy examples. 'triplet_hierarchy' abandons single-level classification
-entirely and trains a --model resnet18 embedding model with HierarchicalTripletLoss, a
-batch-hard triplet loss whose margins (--triplet_margins) scale with SCOPe hierarchy
-distance (same family/superfamily/fold/class/different class); batches are built by
-HierarchicalPKSampler using P-K sampling (--triplet_p, --triplet_k) so the model learns
-an embedding space for retrieval across the whole hierarchy at once rather than a
-classifier for one level. See proteogram/v2/losses.py for the loss implementations.
+Losses (--loss)
+---------------
+ce (default)       cross-entropy at --level, with --label_smoothing (default 0.1;
+                   smoothing can raise accuracy but make features worse for
+                   retrieval, so 0 is worth trying).
+focal              focal loss (--focal_gamma; 0 reduces to CE), same smoothing.
+triplet_hierarchy  ResNet18 embedding trained with HierarchicalTripletLoss, whose
+                   margins (--triplet_margins) grow with SCOPe hierarchy distance;
+                   batches come from HierarchicalPKSampler (--triplet_p families x
+                   --triplet_k proteins). Early stopping uses val P@K at
+                   --triplet_early_stop_level. See proteogram/v2/losses.py.
 
-Note on reproducibility and the use of --test_list (to skip the random split and repeat using the same test set from a previous run): because the test set is applied on top of the current eligibility filters, if you change min_family_size/max_image_size/min_class_size between runs, some listed proteins may get filtered out (you'll see the WARNING with the count) — so keep those filters consistent with the run that generated the list if you want the test set identical.
+Auxiliary heads (--aux_heads, ResNet18 with ce/focal)
+-----------------------------------------------------
+'--aux_heads fold,class' adds fold and class heads on the same pooled feature as
+the main head; the loss is main CE + --aux_weights x each auxiliary CE (default
+0.5, 0.25; a weight of 0 is allowed). Superfamily-only CE gives no reward for
+keeping superfamilies of one fold together, which hurts remote fold retrieval; the
+fold head adds that pull. Test accuracy is printed per head. Only the backbone and
+main head are saved, so search loads the checkpoint like any other.
 
- Usage example:
+Early stopping and validation retrieval (ce/focal)
+--------------------------------------------------
+With --patience, training stops after that many epochs without improvement and
+restores the best epoch; the LR halves after 5 flat epochs (ReduceLROnPlateau) on
+the same metric. --early_stop_metric chooses it:
+  val_loss            the training loss on the val set (default).
+  remote_superfamily  retrieval: remote capped Precision@K at superfamily level
+                      (K = --early_stop_k, default 10) on the val set searched
+                      against itself, with each query's own family removed, averaged
+                      per superfamily. It matches evaluate_methods_v2.py's
+                      rcpatk_superfamily on the same corpus (see
+                      val_remote_superfamily). Needs ResNet18 and val superfamilies
+                      with more than one family, as held-out-family val lists have.
+For ResNet18 CE/focal runs, validation retrieval is logged every epoch whichever
+metric stops training. Val accuracy of the main head (val_acc), its balanced
+accuracy (val_bacc, mean per-label recall, so large superfamilies do not dominate)
+and each aux head's accuracy (val_acc_<level>) are logged every epoch too. A final
+'VAL_SUMMARY epoch=... val_loss=... val_acc=... val_bacc=... val_retrieval=...
+val_retrieval_pooled=...' line reports the kept epoch for batch summaries. Selecting the epoch on validation retrieval makes that score optimistic:
+use it to compare settings, not as a result.
+
+Other training choices
+----------------------
+- ResNet18 is fully trainable (earlier models froze layer1); the backbone learns at
+  0.1x the head LR when pretrained. ViT trains only its last --vit_unfrozen_blocks.
+- Training augmentation is off (color and sharpness changes have no clear physical
+  meaning for proteograms); the transforms are commented out in __main__.
+- --sampling natural (default) shuffles the training set; 'balanced' oversamples so
+  every --level label is drawn equally often.
+- --model vit forces --resize and a 224x224 grid (fixed positional embeddings);
+  --max_image_size still sets which proteins are included.
+- --input_size sets the grid the network sees (default --max_image_size). Pad mode
+  (default) keeps one pixel per residue pair and needs --input_size >=
+  --max_image_size; --resize scales every proteogram to the grid.
+
+Outputs (written next to --data_dir, i.e. in its parent directory)
+-----------------------------------------------------------------
+- <model_file_prefix>_<settings>.pt: {'state_dict', 'meta'}. The meta records the
+  grid (input_size, max_image_size, resize) so search preprocesses queries the same
+  way, plus training settings for provenance: label_smoothing, sampling,
+  augmentation, frozen_layers, early_stop_metric, early_stop_k, val_summary and,
+  with --aux_heads, the aux weights and per-head test accuracy. The file name lists
+  the model, lr, batch size, kept epoch, seed, sizes, min_train<N> or
+  min_class_size<N>, level and loss, then _aux-..., and only for non-default
+  values _ls<x>, _es-rsf<K> and _balanced, then _acc<test accuracy>.
+- loss_curves<settings>.png and, for classifiers, sample_preds<settings>.png.
+- test_list_for_model_<settings>.lst (default; --no-save_test_list to skip) and,
+  with --save_train_list, the train list.
+Test accuracy and the per-class report are printed at the end. When the test list
+is a final held-out set, do not choose settings by it.
+
+Usage examples (run from scripts/v2):
+    # Recommended: explicit leakage-screened split, multi-head CE, retrieval early stopping
+    python train_multiple_models_randomized_eval.py --model resnet18 --loss ce --level superfamily \\
+        --train_list <split>_min_train20.lst --val_list <val list> --test_list <test list> \\
+        --aux_heads fold,class --aux_weights 1.0,0.25 --label_smoothing 0 \\
+        --early_stop_metric remote_superfamily --patience 10 --epochs 200 \\
+        --batch_size 8 --lr 3e-4 --max_image_size 500 --input_size 500 --resize \\
+        --data_dir <proteograms_v2 dir> --tsv_file <annotation TSV>
+    # Random stratified split
     python train_multiple_models_randomized_eval.py --model resnet18 --epochs 50 --batch_size 32 --lr 1e-4 --seed 42
-    python train_multiple_models_randomized_eval.py --model vit --epochs 50 --batch_size 16 --lr 1e-4 --seed 42
+    # Hierarchy-aware triplet embedding
+    python train_multiple_models_randomized_eval.py --model resnet18 --loss triplet_hierarchy --level family \\
+        --triplet_stratify --epochs 100 --patience 15 --lr 1e-3
 """
 import copy
 from sched import scheduler
 import pandas as pd
 import numpy as np
+from collections import Counter
 import os
 import random
 import matplotlib
@@ -50,7 +146,9 @@ import torchvision.models as tv_models
 import torchvision.transforms as transforms
 
 from proteogram.common import read_yaml, find_proteogram_images
-from proteogram.v2 import HierarchicalTripletLoss, HierarchicalPKSampler, SCOPE_LEVELS
+from proteogram.v2 import HierarchicalTripletLoss, HierarchicalPKSampler, MultiLevelCELoss, SCOPE_LEVELS
+from proteogram.v2.similarity_maps import CHANNEL_NAMES, channels_present, mask_channels
+from proteogram.v2.proteogram import ENERGY_SCALING_FILE, read_energy_scaling
 
 
 matplotlib.use('agg')
@@ -60,7 +158,8 @@ class ProteogramDataset(Dataset):
 
     def __init__(self, tsv_file, root_dir, pad=True, level='class', new_size=128, transform=None,
                  names_to_labels=None, min_class_size=0, min_image_size=0, max_image_size=0,
-                 exclude_classes=None, emit_hierarchy=False, min_family_size=0):
+                 exclude_classes=None, emit_hierarchy=False, min_family_size=0,
+                 include_ids=None, drop_channels=None):
         """
         Arguments
         ---------
@@ -107,10 +206,16 @@ class ProteogramDataset(Dataset):
             rather than distinct examples, giving the loss a trivial
             "identical to itself" positive instead of a real one. Default: 0
             (keep all).
+        include_ids : set of str, optional
+            If given, only images whose basename without extension is in this
+            set are loaded (used by --train_list). Default: None (all images).
         """
         self.annot_frame = pd.read_csv(tsv_file, sep='\t')
         self.root_dir = root_dir
         self.files = find_proteogram_images(self.root_dir)
+        if include_ids is not None:
+            self.files = [f for f in self.files
+                          if os.path.splitext(os.path.basename(f))[0] in include_ids]
 
         if min_image_size > 0:
             small = []
@@ -143,6 +248,10 @@ class ProteogramDataset(Dataset):
                       f'First few: {large[:5]}')
         self.transform = transform
         self.pad = pad
+        # --drop_channels: these channels are blanked (set to 0, "no
+        # interaction") in their half of every image before pad/resize, exactly
+        # as search does it for a checkpoint whose meta lists them.
+        self.channels_present = channels_present(drop_channels)
         self.level = level # class, fold, superfamily or family
         self.new_size = new_size
 
@@ -292,12 +401,16 @@ class ProteogramDataset(Dataset):
             # would pass it straight through. convert('RGB') also drops any alpha
             # channel and matches pad_to_size() in measure_similarity_v2.py.
             image = np.array(Image.open(img_name).convert('RGB'))
+            if not all(self.channels_present):
+                image = mask_channels(image, self.channels_present)
             H, W = image.shape[0], image.shape[1]
             DH, DW = self.new_size, self.new_size # desired height / width
             padding = (self.get_pad(H, DH), self.get_pad(W, DW), (0, 0))
             image = np.pad(image, padding, constant_values=128) # pad with gray
         else:
             image = Image.open(img_name).convert('RGB')
+            if not all(self.channels_present):
+                image = Image.fromarray(mask_channels(np.array(image), self.channels_present))
             image = image.resize((self.new_size, self.new_size))
             image = np.array(image)
         if self.transform:
@@ -331,12 +444,14 @@ class ConvNet(nn.Module):
         self.fc1 = nn.Linear(256, 128)
         self.fc2 = nn.Linear(128, num_classes)
 
+    def features(self, x):
+        """The 256-d pooled feature, which search uses as the embedding (Img2Vec
+        strips fc1 and fc2)."""
+        x = self.block4(self.block3(self.block2(self.block1(x))))
+        return self.gap(x).view(x.size(0), -1)  # flatten: (batch, 256)
+
     def forward(self, x):
-        x = self.block1(x)
-        x = self.block2(x)
-        x = self.block3(x)
-        x = self.block4(x)
-        x = self.gap(x).view(x.size(0), -1)    # flatten: (batch, 256)
+        x = self.features(x)
         x = F.dropout(F.relu(self.fc1(x)), p=0.5, training=self.training)
         x = self.fc2(x)
         return x
@@ -349,7 +464,8 @@ def build_vit(num_classes, num_unfrozen_blocks=2):
     input split into 16x16 patches, so it cannot accept the variable-size
     padded inputs the CNN/ResNet18 paths use -- the caller must resize
     proteograms to exactly 224x224 (see the --model == 'vit' handling in
-    __main__, which forces --resize and overrides --max_image_size to 224).
+    __main__, which forces --resize and a 224x224 input grid; --max_image_size
+    still only sets the size cutoff for which proteins are included).
 
     Only the last `num_unfrozen_blocks` of the 12 transformer encoder blocks
     are trainable (along with the final encoder LayerNorm and the new head);
@@ -381,13 +497,14 @@ def build_vit(num_classes, num_unfrozen_blocks=2):
     return model
 
 
-def build_resnet18(num_classes, pretrained=True, freeze_layers=('layer1',)):
+def build_resnet18(num_classes, pretrained=True, freeze_layers=()):
     """ResNet18 with the classification head replaced.
 
-    pretrained=True (default): ImageNet-initialised, with only the first residual
-    block (layer1) frozen — proteograms encode distance-matrix geometry that looks
-    nothing like ImageNet, so the backbone needs freedom to adapt. Regularisation
-    comes from AdamW weight decay rather than aggressive freezing.
+    pretrained=True (default): ImageNet-initialised with every layer trainable
+    (freeze_layers=() by default; earlier models froze layer1). Proteograms encode
+    distance-matrix geometry that looks nothing like ImageNet, so even the first
+    filters may need to adapt. The backbone still trains at 0.1x the head LR, and
+    regularisation comes from AdamW weight decay rather than freezing.
     pretrained=False: random init (weights=None) with NO freezing — freezing
     random weights makes no sense; the whole network must train. Used as the
     from-scratch control that isolates the proteogram signal from ImageNet
@@ -407,7 +524,44 @@ def build_resnet18(num_classes, pretrained=True, freeze_layers=('layer1',)):
     return model
 
 
-def build_resnet18_embedding(embed_dim, pretrained=True, freeze_layers=('layer1',)):
+class MultiHeadResNet18(nn.Module):
+    """ResNet18 with the main classification head plus auxiliary heads for
+    coarser SCOPe levels, all reading the same 512-d pooled feature (--aux_heads).
+
+    The main head is the wrapped ResNet's own fc, so `self.base` is exactly the
+    model build_resnet18() returns: saving `self.base.state_dict()` gives a
+    checkpoint with the usual keys that search (Img2Vec) loads unchanged. The
+    auxiliary heads only shape the shared feature during training and are not
+    saved.
+
+    forward(x) returns {level: logits} for the main level and each aux level.
+    """
+
+    def __init__(self, base, main_level, aux_sizes):
+        super().__init__()
+        self.base = base
+        self.main_level = main_level
+        in_features = base.fc[1].in_features
+        self.aux = nn.ModuleDict({
+            lvl: nn.Sequential(nn.Dropout(0.5), nn.Linear(in_features, n))
+            for lvl, n in aux_sizes.items()
+        })
+
+    def features(self, x):
+        b = self.base
+        x = b.maxpool(b.relu(b.bn1(b.conv1(x))))
+        x = b.layer4(b.layer3(b.layer2(b.layer1(x))))
+        return torch.flatten(b.avgpool(x), 1)
+
+    def forward(self, x):
+        f = self.features(x)
+        out = {self.main_level: self.base.fc(f)}
+        for lvl, head in self.aux.items():
+            out[lvl] = head(f)
+        return out
+
+
+def build_resnet18_embedding(embed_dim, pretrained=True, freeze_layers=()):
     """ResNet18 with the classification head replaced by an embedding projection,
     for hierarchy-aware triplet training (see
     proteogram.v2.losses.HierarchicalTripletLoss). Same pretrained/freezing
@@ -462,6 +616,61 @@ def compute_val_patk(model, val_loader, device, k=5):
         matches = (neighbor_vals == query_vals).float().mean(dim=1)
         results[level] = matches.mean().item()
     return results
+
+
+def resnet18_features(model, x):
+    """The pooled feature search uses as the embedding (Img2Vec strips the
+    classification head): 512-d for a plain ResNet18 or a MultiHeadResNet18,
+    256-d for the from-scratch ConvNet."""
+    if isinstance(model, (MultiHeadResNet18, ConvNet)):
+        return model.features(x)
+    x = model.maxpool(model.relu(model.bn1(model.conv1(x))))
+    x = model.layer4(model.layer3(model.layer2(model.layer1(x))))
+    return torch.flatten(model.avgpool(x), 1)
+
+
+def val_remote_superfamily(model, val_loader, superfamilies, families, device, k=10):
+    """Remote capped Precision@K at superfamily level on the validation set,
+    searched against itself, as in evaluate_methods_v2.py: each query's own
+    family (itself included) is removed from the ranking, and its score is
+    tp / min(R_remote, K), where R_remote = val proteins in the query's
+    superfamily but another family. Queries with R_remote = 0 are skipped.
+    Similarity is cosine on the pooled feature, as in search.
+
+    `superfamilies` and `families` are label lists in val_loader order (it
+    must not shuffle). Returns (macro, pooled, n_queries): macro averages
+    within each superfamily first, so every superfamily counts equally.
+    """
+    model.eval()
+    embeddings = []
+    with torch.no_grad():
+        for data, _ in val_loader:
+            embeddings.append(F.normalize(resnet18_features(model, data.to(device)), dim=1).cpu())
+    emb = torch.cat(embeddings)
+    sf_codes = {s: i for i, s in enumerate(sorted(set(superfamilies)))}
+    fam_codes = {f: i for i, f in enumerate(sorted(set(families)))}
+    sf = torch.tensor([sf_codes[s] for s in superfamilies])
+    fam = torch.tensor([fam_codes[f] for f in families])
+    if emb.size(0) != len(sf):
+        raise RuntimeError(f'Validation retrieval got {emb.size(0)} embeddings for '
+                           f'{len(sf)} labels.')
+
+    same_sf = sf[:, None] == sf[None, :]
+    same_fam = fam[:, None] == fam[None, :]
+    r_remote = (same_sf & ~same_fam).sum(dim=1)
+    sim = (emb @ emb.T).masked_fill(same_fam, float('-inf'))
+    kk = min(k, sim.size(1))
+    top_sim, top_idx = sim.topk(kk, dim=1)
+    # Masked (own-family) entries can fill the top K when few candidates
+    # remain; they are not remote hits, so drop them.
+    tp = ((sf[top_idx] == sf[:, None]) & torch.isfinite(top_sim)).sum(dim=1)
+    keep = r_remote > 0
+    if not keep.any():
+        raise RuntimeError('No validation protein has a same-superfamily protein from another '
+                           'family, so remote superfamily retrieval cannot be scored.')
+    scores = tp[keep].double() / torch.clamp(r_remote[keep], max=k).double()
+    per_sf = pd.Series(scores.numpy()).groupby(sf[keep].numpy()).mean()
+    return float(per_sf.mean()), float(scores.mean()), int(keep.sum())
 
 
 def plot_triplet_curves(training_loss, val_patk_history, fig_path, level='family'):
@@ -599,30 +808,56 @@ def train_model_triplet(model, train_loader, val_loader, optimizer, criterion, e
 
 
 def train_model(model, train_loader, val_loader, optimizer, epochs,
-                patience=None, device=torch.device('cpu')):
-    """Train the ConvNet, tracking train and val loss each epoch.
+                patience=None, device=torch.device('cpu'), retrieval_fn=None,
+                retrieval_name='val retrieval', stop_on_retrieval=False,
+                acc_heads=None):
+    """Train a classifier, tracking train and val loss each epoch.
 
-    If `patience` is set, applies early stopping: training halts when val loss
-    has not improved for that many consecutive epochs, and the best weights are
-    restored. If `patience` is None, all epochs run and no weight restoration
-    is performed.
+    Val accuracy is also logged every epoch from the val-phase forward pass
+    (no extra pass). `acc_heads` lists (name, output_key, target_col) for each
+    head to score, as in select_head; the first entry is the main head, which
+    also gets a balanced accuracy (mean per-label recall over the labels present
+    in val, so large superfamilies do not dominate). Default: one single-head
+    entry. Val labels the model never trained on count as misses.
+
+    When `retrieval_fn` is given, its val retrieval score (higher is better;
+    see val_remote_superfamily) is also computed and logged every epoch. The
+    early-stopping metric is val loss, or that score when `stop_on_retrieval`
+    is set; the LR schedule follows the same metric. If `patience` is set,
+    training halts when the metric has not improved for that many consecutive
+    epochs, and the best weights are restored. If `patience` is None, all
+    epochs run and no weight restoration is performed.
+
+    Returns (model, training_loss, val_loss_history, epochs_trained, summary),
+    where summary holds the kept epoch's val loss and retrieval scores.
     """
     model.to(device)
     training_loss = []
     val_loss_history = []
+    summary = {}
 
-    best_val_loss = float('inf')
+    if stop_on_retrieval and retrieval_fn is None:
+        raise ValueError('stop_on_retrieval needs a retrieval_fn.')
+    use_retrieval = stop_on_retrieval
+    metric_name = retrieval_name if use_retrieval else 'val loss'
+    best_score =-float('inf') if use_retrieval else float('inf')
     best_weights = None
     best_epoch = -1
     epochs_no_improve = 0
 
     # LR scheduler uses its own patience (independent of early stopping patience)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=5, factor=0.5)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, patience=5, factor=0.5, mode='max' if use_retrieval else 'min')
 
     loaders = {'train': train_loader, 'val': val_loader}
+    if acc_heads is None:
+        acc_heads = [('val_acc', None, None)]
 
     for epoch in range(epochs):
         epoch_losses = {}
+        correct = {name: 0 for name, _, _ in acc_heads}
+        n_val = 0
+        main_pred, main_true = [], []
         for phase in ['train', 'val']:
             model.train() if phase == 'train' else model.eval()
             running_loss = 0.0
@@ -636,26 +871,63 @@ def train_model(model, train_loader, val_loader, optimizer, epochs,
                     if phase == 'train':
                         loss.backward()
                         optimizer.step()
+                    else:
+                        for i, (name, key, col) in enumerate(acc_heads):
+                            logits, labels = select_head(output, target, key, col)
+                            pred = logits.argmax(dim=1)
+                            correct[name] += int((pred == labels).sum())
+                            if i == 0:
+                                n_val += int(labels.numel())
+                                main_pred.append(pred.cpu())
+                                main_true.append(labels.cpu())
                     running_loss += loss.item()
                     n_batches += 1
             epoch_losses[phase] = running_loss / n_batches
-        lr_before = optimizer.param_groups[0]['lr']
-        scheduler.step(epoch_losses['val'])
-        lr_after = optimizer.param_groups[0]['lr']
 
+        acc_stats = {name: correct[name] / n_val for name, _, _ in acc_heads} if n_val else {}
+        if main_true:
+            yp, yt = torch.cat(main_pred), torch.cat(main_true)
+            recalls = [float((yp[yt == c] == c).float().mean()) for c in torch.unique(yt)]
+            acc_stats['val_bacc'] = sum(recalls) / len(recalls)
+        acc_str = ''
+        if acc_stats:
+            main_name = acc_heads[0][0]
+            acc_str = f'  val acc: {acc_stats[main_name]:.4f} (balanced {acc_stats["val_bacc"]:.4f}'
+            acc_str += ''.join(f', {name[len("val_acc_"):]} {acc_stats[name]:.4f}'
+                               for name, _, _ in acc_heads[1:])
+            acc_str += ')'
+
+        retrieval_str = ''
+        epoch_stats = {'epoch': epoch + 1, 'val_loss': epoch_losses['val'], **acc_stats}
+        if retrieval_fn is not None:
+            r_macro, r_pooled, n_scored = retrieval_fn(model)
+            retrieval_str = f'  {retrieval_name}: {r_macro:.4f} (pooled {r_pooled:.4f}, n={n_scored})'
+            epoch_stats.update(val_retrieval=r_macro, val_retrieval_pooled=r_pooled)
+        if use_retrieval:
+            score = r_macro
+            improved = score > best_score
+        else:
+            score = epoch_losses['val']
+            improved = score < best_score
+
+        lr_before = optimizer.param_groups[0]['lr']
+        scheduler.step(score)
+        lr_after = optimizer.param_groups[0]['lr']
 
         training_loss.append(epoch_losses['train'])
         val_loss_history.append(epoch_losses['val'])
 
-        improved = epoch_losses['val'] < best_val_loss
         if improved:
-            best_val_loss = epoch_losses['val']
+            best_score = score
             if patience is not None:
                 best_weights = copy.deepcopy(model.state_dict())
                 best_epoch = epoch
+                summary = epoch_stats
             epochs_no_improve = 0
         else:
             epochs_no_improve += 1
+        if patience is None:
+            summary = epoch_stats  # no restoration: the last epoch is kept
 
         suffix = ''
         if patience is not None:
@@ -663,16 +935,16 @@ def train_model(model, train_loader, val_loader, optimizer, epochs,
         if lr_after < lr_before:
             suffix += f' | LR reduced: {lr_before:.2e} → {lr_after:.2e}'
         print(f'Epoch {epoch:>4d}: train loss: {epoch_losses["train"]:.6f}  '
-              f'val loss: {epoch_losses["val"]:.6f}' + suffix)
+              f'val loss: {epoch_losses["val"]:.6f}' + acc_str + retrieval_str + suffix)
 
         if patience is not None and epochs_no_improve >= patience:
-            print(f'Early stopping at epoch {epoch} — no val loss improvement for {patience} epochs.')
+            print(f'Early stopping at epoch {epoch} — no {metric_name} improvement for {patience} epochs.')
             break
 
     if patience is not None and best_weights is not None:
-        print(f'Restoring best weights (val loss: {best_val_loss:.6f})')
+        print(f'Restoring best weights ({metric_name}: {best_score:.6f})')
         model.load_state_dict(best_weights)
-    return model, training_loss, val_loss_history, best_epoch + 1
+    return model, training_loss, val_loss_history, best_epoch + 1, summary
 
 def write_prefix_list(indices, full_dataset, path, label):
     """Write the file-name prefixes (SCOPeIDs) for the given dataset indices,
@@ -696,8 +968,37 @@ def split_train_test(full_dataset, generator):
     )
     return train_dataset, test_dataset
 
-def get_accuracies(model, test_loader, class_names, labels_to_names, device=torch.device('cpu')):
-    """Accuracies per class, classification report, and AUC-ROC."""
+def select_head(outputs, targets, output_key=None, target_col=None):
+    """For multi-head models (--aux_heads): pick one head's logits from the
+    {level: logits} output and the matching column of the (B, 4) hierarchy
+    labels. Single-head models pass through unchanged."""
+    if output_key is not None:
+        outputs = outputs[output_key]
+    if target_col is not None:
+        targets = targets[:, target_col]
+    return outputs, targets
+
+
+def head_accuracy(model, loader, output_key, target_col, device=torch.device('cpu')):
+    """Top-1 accuracy (%) and sample count of one head of a multi-head model."""
+    correct, total = 0, 0
+    model.eval()
+    model.to(device)
+    with torch.no_grad():
+        for data, targets in loader:
+            data, targets = data.to(device), targets.to(device)
+            outputs, targets = select_head(model(data), targets, output_key, target_col)
+            correct += int((outputs.argmax(dim=1) == targets).sum())
+            total += int(targets.numel())
+    return (100.0 * correct / total if total else float('nan')), total
+
+
+def get_accuracies(model, test_loader, class_names, labels_to_names, device=torch.device('cpu'),
+                   output_key=None, target_col=None):
+    """Accuracies per class, classification report, and AUC-ROC.
+
+    output_key/target_col: for multi-head models (--aux_heads), which head to
+    score and which hierarchy-label column holds its targets (see select_head)."""
     correct_pred = {classname: 0 for classname in class_names}
     total_pred = {classname: 0 for classname in class_names}
     total_correct = 0
@@ -710,7 +1011,7 @@ def get_accuracies(model, test_loader, class_names, labels_to_names, device=torc
     with torch.no_grad():
         for (data, targets) in test_loader:
             data, targets = data.to(device), targets.to(device)
-            outputs = model(data)
+            outputs, targets = select_head(model(data), targets, output_key, target_col)
             probs = torch.softmax(outputs, dim=1)
             _, predictions = torch.max(outputs, 1)
             y_scores.append(probs.cpu().numpy())
@@ -784,8 +1085,10 @@ def get_accuracies(model, test_loader, class_names, labels_to_names, device=torc
     return overall_accuracy_str
 
 
-def view_pred_set(model, test_loader, num_preds, labels_to_names, fig_path):
-    """Graph a set of predictions with labels and save plot."""
+def view_pred_set(model, test_loader, num_preds, labels_to_names, fig_path,
+                  output_key=None, target_col=None):
+    """Graph a set of predictions with labels and save plot. output_key/
+    target_col select one head of a multi-head model (see select_head)."""
     predictions = []
     images = []
     labels = []
@@ -793,8 +1096,8 @@ def view_pred_set(model, test_loader, num_preds, labels_to_names, fig_path):
         cnt = 1
         for (data, target) in test_loader:
             images.append(data)
+            outputs, target = select_head(model(data), target, output_key, target_col)
             labels.append(target[0])
-            outputs = model(data)
             _, predicted = torch.max(outputs, 1)
             predictions.append(predicted[0])
 
@@ -909,7 +1212,8 @@ if __name__ == '__main__':
                         help="Model architecture: 'cnn' (from-scratch 4-block ConvNet), "
                              "'resnet18' (pretrained ResNet18 fine-tuning), or 'vit' "
                              "(pretrained ViT-B/16 fine-tuning). Note: 'vit' forces --resize "
-                             "and a fixed 224x224 input size (overriding --max_image_size), "
+                             "and a fixed 224x224 input grid (overriding --input_size; "
+                             "--max_image_size still sets which proteins are included), "
                              "since ViT-B/16's positional embeddings require a fixed input "
                              "shape and cannot use the padded/variable-size inputs the other "
                              "two architectures accept. Default: cnn.")
@@ -951,7 +1255,38 @@ if __name__ == '__main__':
                         type=int,
                         default=None,
                         help="Early stopping patience: stop after this many epochs "
-                             "with no improvement in val loss. Omit to disable early stopping.")
+                             "with no improvement in the --early_stop_metric (val loss by "
+                             "default) and restore the best weights. Omit to disable early "
+                             "stopping.")
+    parser.add_argument('--early_stop_metric',
+                        choices=['val_loss', 'remote_superfamily'],
+                        default='val_loss',
+                        help="For --loss ce/focal: what selects the best epoch and drives the "
+                             "LR schedule. 'val_loss' (default) is the classification loss. "
+                             "'remote_superfamily' is retrieval: remote capped Precision@K at "
+                             "superfamily level on the validation set searched against itself "
+                             "(own family removed; K = --early_stop_k), averaged per superfamily "
+                             "as in evaluate_methods_v2.py, using the pooled feature and cosine "
+                             "similarity that search uses. Needs --model resnet18 and val "
+                             "superfamilies with more than one family, e.g. the held-out-family "
+                             "val list.")
+    parser.add_argument('--early_stop_k',
+                        type=int,
+                        default=10,
+                        help="K for --early_stop_metric remote_superfamily. Default: 10.")
+    parser.add_argument('--label_smoothing',
+                        type=float,
+                        default=0.1,
+                        help="Label smoothing for --loss ce/focal (main and auxiliary heads). "
+                             "Smoothing tends to raise accuracy but can make the features worse "
+                             "for retrieval; 0 turns it off. Default: 0.1.")
+    parser.add_argument('--sampling',
+                        choices=['natural', 'balanced'],
+                        default='natural',
+                        help="How training batches are drawn for --loss ce/focal. 'natural' "
+                             "(default) shuffles the training set, so large labels are seen "
+                             "more often. 'balanced' oversamples with replacement so every "
+                             "--level label is drawn equally often.")
     parser.add_argument('--seed',
                         type=int,
                         default=0,
@@ -987,7 +1322,27 @@ if __name__ == '__main__':
                              "train/val are a random split of the remaining eligible proteograms "
                              "(--val_size is then the validation fraction of that remainder). "
                              "--test_size is ignored. Lets you repeat training against the same "
-                             "fixed test set across runs.")
+                             "fixed test set across runs. Combine with --val_list to fix both.")
+    parser.add_argument('--val_list',
+                        type=str,
+                        default=None,
+                        help="Path to a file of validation protein prefixes (one SCOPeID per "
+                             "line), e.g. the held-out-family val list written by "
+                             "scripts/utilities/create_heldout_family_list.py. When given, the "
+                             "validation set (used for early stopping and best-checkpoint "
+                             "selection) is exactly the eligible proteograms in this list "
+                             "instead of a random --val_size split. With --test_list as well, "
+                             "train is everything eligible in neither list; without it, the "
+                             "test set is a random split of the remainder (--test_size is then "
+                             "the test fraction of that remainder). Must not overlap --test_list.")
+    parser.add_argument('--train_list',
+                        type=str,
+                        default=None,
+                        help="Path to a file of training protein prefixes (one SCOPeID per "
+                             "line), e.g. from create_heldout_family_list.py --clean_split. "
+                             "Requires --test_list and --val_list. Only the listed proteins "
+                             "are loaded, the lists define the label set, and --min_class_size "
+                             "is ignored. Every val/test label must have training proteins.")
     parser.add_argument('--max_image_size',
                         type=int,
                         default=200,
@@ -1008,6 +1363,16 @@ if __name__ == '__main__':
                              "up to 750 residues but resizes them down to an efficient 256x256. "
                              "In pad mode --input_size must be >= --max_image_size (padding cannot "
                              "shrink an image larger than the grid).")
+    parser.add_argument('--drop_channels',
+                        type=str,
+                        default=None,
+                        help="Comma-separated proteogram channels to blank (set to 0) in every "
+                             "train/val/test image, for channel ablation: "
+                             f"{', '.join(CHANNEL_NAMES)}. Upper half: VdW attractive (R), VdW "
+                             "repulsive (G), hydrophobicity difference (B, 'distance'); lower half: "
+                             "electrostatic attractive (R), electrostatic repulsive (G), hydrophobicity "
+                             "mean (B, 'hydrophobicity'). "
+                             "Recorded in the checkpoint meta so search blanks the same channels.")
     parser.add_argument('--exclude_classes', '-x',
                         type=str,
                         default=None,
@@ -1040,6 +1405,23 @@ if __name__ == '__main__':
                         help="Focusing parameter gamma for focal loss (ignored when --loss=ce). "
                              "gamma=0 reduces to cross-entropy; gamma=2 is the RetinaNet default. "
                              "Default: 2.0.")
+    parser.add_argument('--aux_heads',
+                        type=str,
+                        default=None,
+                        help="Comma-separated coarser SCOPe levels to add auxiliary classification "
+                             "heads for, e.g. 'fold,class' when training at --level superfamily. "
+                             "Each head reads the same pooled feature as the main head (the "
+                             "retrieval embedding), and its loss is added with --aux_weights, so "
+                             "same-fold superfamilies stay closer together in the embedding. "
+                             "Test accuracy is reported per head. The heads are training-only: the "
+                             "saved checkpoint holds the backbone and main head in the usual "
+                             "format. Only with --model resnet18 and --loss ce/focal. Default: off.")
+    parser.add_argument('--aux_weights',
+                        type=str,
+                        default=None,
+                        help="Comma-separated loss weights for --aux_heads, in the same order "
+                             "(the main level's weight is 1.0). Default: 0.5 for the first aux "
+                             "head, halving for each further one (e.g. 'fold,class' -> 0.5,0.25).")
     parser.add_argument('--embed_dim',
                         type=int,
                         default=128,
@@ -1124,6 +1506,14 @@ if __name__ == '__main__':
                              "for the levels you care about. Ignored otherwise. Default: family.")
     args = parser.parse_args()
 
+    # Validated channel names, in CHANNELS order (raises on a typo).
+    _present = channels_present(args.drop_channels)
+    drop_list = [n for n, keep in zip(CHANNEL_NAMES, _present) if not keep]
+    if drop_list:
+        if len(drop_list) == len(CHANNEL_NAMES):
+            raise ValueError('--drop_channels would blank every channel.')
+        print(f'Channel ablation: blanking {", ".join(drop_list)} in every image.')
+
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -1139,8 +1529,61 @@ if __name__ == '__main__':
 
     config = read_yaml('config.yml')
     root_dir = args.data_dir or config['training_data_dir']
+    # Energy scaling of these images (rescale_energy_channels.py writes
+    # energy_scaling.json into the folder). None = the per-image default. It is
+    # saved in the checkpoint meta so query-time Proteograms are scaled the same
+    # way, and tags the model file so schemes don't overwrite each other.
+    energy_scaling = read_energy_scaling(root_dir)
+    if energy_scaling:
+        print(f"Energy scaling: {energy_scaling['scheme']} ({ENERGY_SCALING_FILE} in {root_dir})")
+    # Tagged whenever the folder has a scaling file, p99 included: a p99 control
+    # rebuilt from a new MD run must not share a file name with (and so be
+    # skipped for, or overwrite) a model trained on the original images.
+    _energy_tag = f"_energy-{energy_scaling['scheme']}" if energy_scaling else ''
     # Get level from command line or config, with command line taking precedence. Default to 'class' if neither is provided.
     level = args.level or config.get('scope_level', 'class')
+
+    # Auxiliary heads (--aux_heads): {level: loss weight}, main level excluded.
+    aux_weights = {}
+    if args.aux_heads:
+        aux_levels = [l.strip() for l in args.aux_heads.split(',') if l.strip()]
+        if args.model != 'resnet18':
+            raise ValueError('--aux_heads currently only supports --model resnet18.')
+        if args.loss == 'triplet_hierarchy':
+            raise ValueError('--aux_heads is for --loss ce/focal; triplet_hierarchy already '
+                             'uses every SCOPe level.')
+        bad = [l for l in aux_levels if l not in SCOPE_LEVELS or l == 'family']
+        if bad:
+            raise ValueError(f'--aux_heads levels must be class, fold or superfamily; got {bad}.')
+        if level in aux_levels:
+            raise ValueError(f'--aux_heads includes the main --level ({level}); list only the '
+                             f'extra levels.')
+        if len(set(aux_levels)) != len(aux_levels):
+            raise ValueError(f'--aux_heads lists a level twice: {aux_levels}.')
+        if args.aux_weights:
+            weights = [float(w) for w in args.aux_weights.split(',')]
+            if len(weights) != len(aux_levels):
+                raise ValueError(f'--aux_weights has {len(weights)} value(s) for '
+                                 f'{len(aux_levels)} --aux_heads level(s).')
+        else:
+            weights = [0.5 / 2 ** i for i in range(len(aux_levels))]
+        aux_weights = dict(zip(aux_levels, weights))
+    elif args.aux_weights:
+        raise ValueError('--aux_weights needs --aux_heads.')
+
+    if args.early_stop_metric != 'val_loss':
+        if args.loss == 'triplet_hierarchy':
+            raise ValueError('--early_stop_metric is for --loss ce/focal; triplet_hierarchy '
+                             'already stops on retrieval (--triplet_early_stop_level).')
+        if args.model not in ('resnet18', 'cnn'):
+            raise ValueError('--early_stop_metric remote_superfamily needs --model resnet18 or cnn.')
+        if args.early_stop_k < 1:
+            raise ValueError('--early_stop_k must be at least 1.')
+        if args.patience is None:
+            print('NOTE: without --patience, all epochs run and the last epoch is kept; '
+                  '--early_stop_metric then only drives the LR schedule.')
+    if not 0.0 <= args.label_smoothing < 1.0:
+        raise ValueError('--label_smoothing must be in [0, 1).')
 
     if args.epochs:
         epochs = args.epochs
@@ -1207,9 +1650,11 @@ if __name__ == '__main__':
     # so the pretrained feature detectors remain valid. The ConvNet was not pretrained, so it doesn't strictly require ImageNet normalisation, but applying the same normalisation to both models allows for a more controlled comparison.
     _imagenet_norm = transforms.Normalize(mean=[0.485, 0.456, 0.406],
                                           std=[0.229, 0.224, 0.225])
+    # Augmentation is off: color and sharpness changes have no clear physical
+    # meaning for proteograms. Uncomment to restore it for older-run comparisons.
     _augment = [
-        transforms.RandomApply([transforms.ColorJitter(brightness=0.1, contrast=0.1)], p=0.1),
-        transforms.RandomApply([transforms.RandomAdjustSharpness(sharpness_factor=2)], p=0.1),
+        # transforms.RandomApply([transforms.ColorJitter(brightness=0.1, contrast=0.1)], p=0.1),
+        # transforms.RandomApply([transforms.RandomAdjustSharpness(sharpness_factor=2)], p=0.1),
     ]
 
     if args.model == 'resnet18':
@@ -1230,6 +1675,17 @@ if __name__ == '__main__':
     g = torch.Generator()
     g.manual_seed(args.seed)
 
+    include_ids = None
+    if args.train_list:
+        if not (args.test_list and args.val_list):
+            raise ValueError('--train_list requires both --test_list and --val_list.')
+        include_ids = set()
+        for path in (args.train_list, args.test_list, args.val_list):
+            with open(path) as f:
+                include_ids |= {line.strip() for line in f if line.strip()}
+        print(f'--train_list: loading only the {len(include_ids)} listed proteins; '
+              f'--min_class_size is ignored.')
+
     full_dataset = ProteogramDataset(
         tsv_file=tsv_file,
         root_dir=root_dir,
@@ -1238,56 +1694,119 @@ if __name__ == '__main__':
         pad=not args.resize,
         transform=None,
         # exclude classes with fewer than this many samples to avoid extreme class imbalance
-        min_class_size=args.min_class_size,
+        min_class_size=0 if args.train_list else args.min_class_size,
+        include_ids=include_ids,
         min_image_size=20,
         max_image_size=args.max_image_size,
         exclude_classes=exclude_classes,
-        emit_hierarchy=(args.loss == 'triplet_hierarchy'),
+        drop_channels=args.drop_channels,
+        # Hierarchy labels (B, 4) also feed the --aux_heads losses.
+        emit_hierarchy=(args.loss == 'triplet_hierarchy' or bool(aux_weights)),
         min_family_size=(args.min_family_size if args.loss == 'triplet_hierarchy' else 0))
+
+    if aux_weights:
+        # The main head's targets come from the hierarchy column for `level`,
+        # while accuracy reporting names them via labels_to_names -- the two
+        # numberings must agree (both are sorted label names over the same files).
+        if full_dataset.hierarchy_names_to_labels[level] != full_dataset.names_to_labels:
+            raise RuntimeError(f'Hierarchy label numbering for {level} does not match the '
+                               f'main label numbering; cannot train --aux_heads.')
 
     all_indices = list(range(len(full_dataset)))
     labels = full_dataset.labels
 
-    if args.test_list:
-        # Static test set: held-out = eligible proteograms whose prefix is in
-        # the list; train/val are a random split of the remainder. Prefixes are
-        # matched against each file's basename-without-extension, the same form
-        # --save_test_list writes. Lets a run reproduce an exact test set even
-        # though train/val still vary with --seed. --test_size is ignored here.
-        with open(args.test_list) as f:
-            wanted = {line.strip() for line in f if line.strip()}
+    def _split_off(indices, fraction, what):
+        """Stratified split of `indices`, returning (rest, split_off). Falls back to
+        an unstratified split if some label has < 2 members in `indices` (which
+        sklearn's stratify can't handle) -- e.g. after a held-out-family list has
+        taken most of a small label."""
+        pool_labels = [labels[i] for i in indices]
+        stratify = pool_labels
+        if min(np.bincount(pool_labels)[np.unique(pool_labels)]) < 2:
+            print(f'WARNING: some label has < 2 proteograms left for the {what} split; '
+                  f'splitting without stratification.')
+            stratify = None
+        return train_test_split(indices, test_size=fraction,
+                                random_state=args.seed, stratify=stratify)
 
+    if args.test_list or args.val_list:
+        # Static test and/or val sets: each is the eligible proteograms whose
+        # prefix is in its list, and whichever is not given is a random split of
+        # the remainder. Prefixes are matched against each file's
+        # basename-without-extension, the same form --save_test_list writes. Lets
+        # a run reproduce an exact test set (and, with --val_list, an exact
+        # validation set -- e.g. held-out families, so early stopping selects
+        # for generalization to unseen families rather than in-distribution fit).
         def _prefix(i):
             return os.path.splitext(os.path.basename(full_dataset.files[i]))[0]
 
-        test_indices = [i for i in all_indices if _prefix(i) in wanted]
-        pool_indices = [i for i in all_indices if _prefix(i) not in wanted]
+        def _indices_from_list(path, flag):
+            with open(path) as f:
+                wanted = {line.strip() for line in f if line.strip()}
+            found = [i for i in all_indices if _prefix(i) in wanted]
+            missing = wanted - {_prefix(i) for i in found}
+            if missing:
+                print(f'WARNING: {len(missing)} prefix(es) from {flag} not found among '
+                      f'eligible proteograms (excluded by the current filters, or absent from '
+                      f'--data_dir). Those proteins will NOT be used. '
+                      f'First few: {sorted(missing)[:5]}')
+            if not found:
+                raise RuntimeError(f'{flag} matched no eligible proteograms — check that its '
+                                   'prefixes correspond to files in --data_dir and survive the '
+                                   'active filters (min_class_size/min_family_size/max_image_size).')
+            return found
 
-        missing = wanted - {_prefix(i) for i in test_indices}
-        if missing:
-            print(f'WARNING: {len(missing)} prefix(es) from --test_list not found among '
-                  f'eligible proteograms (excluded by the current filters, or absent from '
-                  f'--data_dir). Those proteins will NOT be in the test set. '
-                  f'First few: {sorted(missing)[:5]}')
-        if not test_indices:
-            raise RuntimeError('--test_list matched no eligible proteograms — check that its '
-                               'prefixes correspond to files in --data_dir and survive the '
-                               'active filters (min_class_size/min_family_size/max_image_size).')
+        test_indices = _indices_from_list(args.test_list, '--test_list') if args.test_list else None
+        val_indices = _indices_from_list(args.val_list, '--val_list') if args.val_list else None
+        if test_indices is not None and val_indices is not None:
+            overlap = set(test_indices) & set(val_indices)
+            if overlap:
+                raise RuntimeError(f'--test_list and --val_list share {len(overlap)} eligible '
+                                   f'proteogram(s), e.g. {sorted(_prefix(i) for i in overlap)[:5]}.')
+        fixed = set(test_indices or []) | set(val_indices or [])
+        if args.train_list:
+            pool_indices = _indices_from_list(args.train_list, '--train_list')
+            overlap = set(pool_indices) & fixed
+            if overlap:
+                raise RuntimeError(f'--train_list shares {len(overlap)} proteogram(s) with '
+                                   f'--test_list/--val_list, e.g. '
+                                   f'{sorted(_prefix(i) for i in overlap)[:5]}.')
+        else:
+            pool_indices = [i for i in all_indices if i not in fixed]
         if not pool_indices:
-            raise RuntimeError('--test_list covers every eligible proteogram — no data left '
-                               'for train/val.')
-        if not (0.0 < args.val_size < 1.0):
-            raise ValueError('--val_size must be in (0, 1) when using --test_list.')
+            raise RuntimeError('--test_list/--val_list cover every eligible proteogram — no '
+                               'data left for training.')
 
-        train_indices, val_indices = train_test_split(
-            pool_indices,
-            test_size=args.val_size,
-            random_state=args.seed,
-            stratify=[labels[i] for i in pool_indices])
-        print(f'Static test list ({os.path.basename(args.test_list)}): '
-              f'{len(test_indices)} test held-out; remaining {len(pool_indices)} split '
-              f'(seed={args.seed}) into {len(train_indices)} train / {len(val_indices)} val '
-              f'(val = {args.val_size:.0%} of remainder; --test_size ignored).')
+        if val_indices is None:
+            if not (0.0 < args.val_size < 1.0):
+                raise ValueError('--val_size must be in (0, 1) when using --test_list.')
+            train_indices, val_indices = _split_off(pool_indices, args.val_size, 'val')
+            note = f'val = {args.val_size:.0%} of remainder; --test_size ignored'
+        elif test_indices is None:
+            if not (0.0 < args.test_size < 1.0):
+                raise ValueError('--test_size must be in (0, 1) when using --val_list.')
+            train_indices, test_indices = _split_off(pool_indices, args.test_size, 'test')
+            note = f'test = {args.test_size:.0%} of remainder; --val_size ignored'
+        else:
+            train_indices = pool_indices
+            note = '--test_size/--val_size ignored'
+        sources = ', '.join(f'{name} from {os.path.basename(path)}'
+                            for name, path in (('train', args.train_list),
+                                               ('test', args.test_list), ('val', args.val_list))
+                            if path)
+        print(f'Static split ({sources}; seed={args.seed}): {len(train_indices)} train / '
+              f'{len(val_indices)} val / {len(test_indices)} test (held-out) ({note}).')
+
+        # Labels missing from train can't be learned; with held-out lists built
+        # by create_heldout_family_list.py this shouldn't happen, so flag it.
+        train_label_set = {labels[i] for i in train_indices}
+        unseen = {labels[i] for i in val_indices + test_indices} - train_label_set
+        if unseen:
+            names = sorted(full_dataset.labels_to_names[l] for l in unseen)[:5]
+            if args.train_list:
+                raise RuntimeError(f'{len(unseen)} label(s) in val/test have no proteins in '
+                                   f'--train_list, e.g. {names}.')
+            print(f'WARNING: {len(unseen)} label(s) in val/test have no training examples: {names}')
     else:
         train_val_indices, test_indices = train_test_split(
             all_indices,
@@ -1305,19 +1824,56 @@ if __name__ == '__main__':
         print(f'Stratified split (seed={args.seed}): '
               f'{len(train_indices)} train / {len(val_indices)} val / {len(test_indices)} test (held-out)')
 
+    # File-name tag for the class-size rule actually applied.
+    size_tag = f'min_class_size{args.min_class_size}'
+    if args.train_list:
+        size_tag = f'min_train{min(Counter(labels[i] for i in train_indices).values())}'
+
     train_split = TransformedSubset(Subset(full_dataset, train_indices), transform_train)
     val_split   = TransformedSubset(Subset(full_dataset, val_indices),   transform_eval)
     test_split  = TransformedSubset(Subset(full_dataset, test_indices),  transform_eval)
 
-    # WeightedRandomSampler: oversample minority classes so each epoch sees
-    # a balanced class distribution regardless of raw class frequencies.
-    train_labels = [full_dataset.labels[i] for i in train_indices]
-    label_counts = torch.bincount(torch.tensor(train_labels))
-    class_weights = torch.where(
-        label_counts > 0, 1.0 / label_counts.float(), torch.zeros_like(label_counts.float()))
-    sample_weights = [class_weights[lbl].item() for lbl in train_labels]
-    sampler = torch.utils.data.WeightedRandomSampler(
-        weights=sample_weights, num_samples=len(sample_weights), replacement=True)
+    # --sampling balanced: WeightedRandomSampler oversamples small labels so each
+    # epoch sees a balanced label distribution. 'natural' just shuffles.
+    sampler = None
+    if args.sampling == 'balanced' and args.loss != 'triplet_hierarchy':
+        train_labels = [full_dataset.labels[i] for i in train_indices]
+        label_counts = torch.bincount(torch.tensor(train_labels))
+        class_weights = torch.where(
+            label_counts > 0, 1.0 / label_counts.float(), torch.zeros_like(label_counts.float()))
+        sample_weights = [class_weights[lbl].item() for lbl in train_labels]
+        sampler = torch.utils.data.WeightedRandomSampler(
+            weights=sample_weights, num_samples=len(sample_weights), replacement=True,
+            generator=g)
+    print(f'Training sampling: {args.sampling}' if args.loss != 'triplet_hierarchy'
+          else 'Training sampling: HierarchicalPKSampler (--sampling ignored)')
+
+    # Val retrieval (remote superfamily capped P@K) is logged every epoch for
+    # ResNet18 CE/focal runs whenever the val set can score it, and is the
+    # early-stopping metric with --early_stop_metric remote_superfamily. It
+    # needs each val protein's superfamily and family in val_loader order.
+    track_retrieval = False
+    if args.model in ('resnet18', 'cnn') and args.loss != 'triplet_hierarchy':
+        annot = full_dataset.annot_frame.drop_duplicates('SCOPeID').set_index('SCOPeID')
+        val_ids = [os.path.splitext(os.path.basename(full_dataset.files[i]))[0]
+                   for i in val_indices]
+        val_sf = annot.loc[val_ids, 'SCOPeSuperfamily'].astype(str).tolist()
+        val_fam = annot.loc[val_ids, 'SCOPeFamily'].astype(str).tolist()
+        fams_per_sf = {}
+        for s, f in zip(val_sf, val_fam):
+            fams_per_sf.setdefault(s, set()).add(f)
+        n_sf_scorable = sum(len(fs) > 1 for fs in fams_per_sf.values())
+        track_retrieval = n_sf_scorable > 0
+        if args.early_stop_metric == 'remote_superfamily':
+            if not track_retrieval:
+                raise RuntimeError('--early_stop_metric remote_superfamily: no val superfamily '
+                                   'has more than one family, so there is nothing to score.')
+            print(f'Early stopping on remote superfamily capped P@{args.early_stop_k} over '
+                  f'{len(val_ids)} val proteins ({n_sf_scorable} superfamilies with more than '
+                  f'one family in val).')
+        elif track_retrieval:
+            print(f'Logging val remote superfamily capped P@{args.early_stop_k} each epoch '
+                  f'({n_sf_scorable} scorable superfamilies); early stopping uses val loss.')
 
     class_names = full_dataset.label_names_unique
 
@@ -1348,15 +1904,21 @@ if __name__ == '__main__':
     else:
         train_loader = DataLoader(train_split,
                                   batch_size=args.batch_size,
-                                  # Note, shuffle is mutually exclusive with sampler
-                                  shuffle=True,
-                                #   sampler=sampler,
+                                  # shuffle and sampler are mutually exclusive
+                                  shuffle=sampler is None,
+                                  sampler=sampler,
                                   worker_init_fn=seed_worker)
+    # Must not shuffle: val_remote_superfamily pairs embeddings with labels by order.
     val_loader = DataLoader(val_split,
                             batch_size=args.batch_size,
                             shuffle=False,
                             worker_init_fn=seed_worker,
                             generator=g)
+    retrieval_fn = None
+    if track_retrieval:
+        def retrieval_fn(m):
+            return val_remote_superfamily(m, val_loader, val_sf, val_fam, device,
+                                          k=args.early_stop_k)
     test_loader = DataLoader(test_split,
                              batch_size=1 if args.loss != 'triplet_hierarchy' else args.batch_size,
                              shuffle=False,
@@ -1410,7 +1972,7 @@ if __name__ == '__main__':
         _scratch_tag = '' if args.pretrained else '_scratch'
         suffix = (f'_{args.model}{_scratch_tag}_lr{lr}_bs{args.triplet_p * args.triplet_k}_e{epochs_trained}_'
                   f'seed{args.seed}_max_image_size{args.max_image_size}_{_grid_tag}_'
-                  f'min_class_size{args.min_class_size}_loss-triplet_hierarchy_'
+                  f'{size_tag}_loss-triplet_hierarchy{_energy_tag}_'
                   f'embeddim{args.embed_dim}_famPatK{test_patk["family"]:.3f}')
 
         # 'mean' isn't a per-epoch dict key (val_patk_history entries are keyed
@@ -1446,6 +2008,7 @@ if __name__ == '__main__':
                 # max_image_size only for legacy checkpoints that predate it.
                 'meta': {'kind': 'embedding', 'architecture': 'resnet18',
                          'embed_dim': args.embed_dim,
+                         'energy_scaling': energy_scaling,
                          'input_size': image_resize,
                          'max_image_size': args.max_image_size,
                          'resize': args.resize,
@@ -1470,8 +2033,23 @@ if __name__ == '__main__':
             # gently, train the new head fast). From scratch, train everything at
             # a uniform rate.
             backbone_lr = args.lr * 0.1 if args.pretrained else args.lr
-            backbone_params = [p for n, p in model.named_parameters() if 'fc' not in n and p.requires_grad]
-            head_params = list(model.fc.parameters())
+            if aux_weights:
+                aux_sizes = {lvl: len(full_dataset.hierarchy_names_to_labels[lvl])
+                             for lvl in aux_weights}
+                model = MultiHeadResNet18(model, level, aux_sizes)
+                print('Auxiliary heads: ' + ', '.join(
+                    f'{lvl} ({n} classes, loss weight {aux_weights[lvl]})'
+                    for lvl, n in aux_sizes.items())
+                      + f'; main head: {level} ({num_classes} classes, weight 1.0)')
+                for lvl, n in aux_sizes.items():
+                    if n < 2:
+                        print(f'WARNING: the {lvl} head has only {n} class in this data, so '
+                              f'it is always right and adds no training signal.')
+            # Heads (main fc + any aux heads) train at the full LR, the backbone gently.
+            backbone_params = [p for n, p in model.named_parameters()
+                               if 'fc' not in n and not n.startswith('aux.') and p.requires_grad]
+            head_params = [p for n, p in model.named_parameters()
+                           if 'fc' in n or n.startswith('aux.')]
             optimizer = optim.AdamW([
                 {'params': backbone_params, 'lr': backbone_lr},
                 {'params': head_params,     'lr': args.lr},
@@ -1498,30 +2076,76 @@ if __name__ == '__main__':
             print(f'ConvNet (from scratch): LR={args.lr:.2e}')
 
         if args.loss == 'focal':
-            loss_criteria = FocalLoss(gamma=args.focal_gamma, label_smoothing=0.1)
-            print(f'Loss: FocalLoss(gamma={args.focal_gamma}, label_smoothing=0.1)')
+            loss_criteria = FocalLoss(gamma=args.focal_gamma, label_smoothing=args.label_smoothing)
+            print(f'Loss: FocalLoss(gamma={args.focal_gamma}, label_smoothing={args.label_smoothing})')
         else:
-            loss_criteria = nn.CrossEntropyLoss(label_smoothing=0.1)
-            print('Loss: CrossEntropyLoss(label_smoothing=0.1)')
-        model, training_loss, val_loss, epochs_trained = train_model(model,
+            loss_criteria = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
+            print(f'Loss: CrossEntropyLoss(label_smoothing={args.label_smoothing})')
+        if aux_weights:
+            # train_model() reads the module-level loss_criteria, so wrapping it
+            # here is all the training loop needs.
+            loss_criteria = MultiLevelCELoss({level: 1.0, **aux_weights}, loss_criteria)
+            print('Total loss = ' + ' + '.join(
+                f'{w}*{lvl}' for lvl, w in {level: 1.0, **aux_weights}.items())
+                  + ' (val loss for LR schedule/early stopping is this total)')
+        # Multi-head models return {level: logits}; score the main head against
+        # its column of the (B, 4) hierarchy labels.
+        main_key = level if aux_weights else None
+        main_col = SCOPE_LEVELS.index(level) if aux_weights else None
+        stop_on_retrieval = args.early_stop_metric == 'remote_superfamily'
+        acc_heads = [('val_acc', main_key, main_col)] + [
+            (f'val_acc_{lvl}', lvl, SCOPE_LEVELS.index(lvl)) for lvl in aux_weights]
+        model, training_loss, val_loss, epochs_trained, val_summary = train_model(model,
                             train_loader=train_loader,
                             val_loader=val_loader,
                             optimizer=optimizer,
                             epochs=args.epochs,
                             patience=args.patience,
-                            device=device)
+                            device=device,
+                            retrieval_fn=retrieval_fn,
+                            retrieval_name=f'val remote sf cP@{args.early_stop_k}',
+                            stop_on_retrieval=stop_on_retrieval,
+                            acc_heads=acc_heads)
+        # One parseable line for batch summaries (e.g. scripts/v2/tune_min_train20.sh).
+        print('VAL_SUMMARY ' + ' '.join(
+            f'{k}={v:.6f}' if isinstance(v, float) else f'{k}={v}'
+            for k, v in val_summary.items()))
 
         overall_accuracy = get_accuracies(model,
                        test_loader,
                        class_names,
-                       full_dataset.labels_to_names)
+                       full_dataset.labels_to_names,
+                       output_key=main_key, target_col=main_col)
+
+        aux_test_accuracy = {}
+        if aux_weights:
+            print('\nTest accuracy per head:')
+            for lvl in [level] + list(aux_weights):
+                acc, n = head_accuracy(model, test_loader, lvl, SCOPE_LEVELS.index(lvl))
+                n_cls = len(full_dataset.hierarchy_names_to_labels[lvl])
+                role = 'main' if lvl == level else f'aux, weight {aux_weights[lvl]}'
+                print(f'  {lvl:<12} ({role}; {n_cls} classes): {acc:.1f} % of {n} test proteins')
+                if lvl != level:
+                    aux_test_accuracy[lvl] = round(acc, 2)
 
         loss_tag = f'focal_g{args.focal_gamma}' if args.loss == 'focal' else 'ce'
+        if aux_weights:
+            loss_tag += '_aux-' + '-'.join(f'{lvl}{w:g}' for lvl, w in aux_weights.items())
+        # Non-default settings only, so earlier file names keep their form.
+        if args.label_smoothing != 0.1:
+            loss_tag += f'_ls{args.label_smoothing:g}'
+        if stop_on_retrieval:
+            loss_tag += f'_es-rsf{args.early_stop_k}'
+        if args.sampling != 'natural':
+            loss_tag += f'_{args.sampling}'
+        if drop_list:
+            loss_tag += '_drop-' + '-'.join(drop_list)
+        loss_tag += _energy_tag
         model_tag = f'{args.model}_unfrozen{args.vit_unfrozen_blocks}' if args.model == 'vit' else args.model
         if args.model == 'resnet18' and not args.pretrained:
             model_tag += '_scratch'
         _grid_tag = f'input{image_resize}_{"resize" if args.resize else "pad"}'
-        suffix = f'_{model_tag}_lr{lr}_bs{batch_size}_e{epochs_trained}_seed{args.seed}_max_image_size{args.max_image_size}_{_grid_tag}_min_class_size{args.min_class_size}_level-{level}_loss{loss_tag}_acc{overall_accuracy}'
+        suffix = f'_{model_tag}_lr{lr}_bs{batch_size}_e{epochs_trained}_seed{args.seed}_max_image_size{args.max_image_size}_{_grid_tag}_{size_tag}_level-{level}_loss{loss_tag}_acc{overall_accuracy}'
 
         plot_losses(training_loss, val_loss,
                     fig_path=os.path.join(output_dir, f'loss_curves{suffix}.png'))
@@ -1541,15 +2165,34 @@ if __name__ == '__main__':
             # (penultimate features are the retrieval embedding), rather than
             # keeping fc as an embedding projection. Older bare-state_dict CE
             # checkpoints still load via Img2Vec's key-signature fallback.
+            # With --aux_heads only the wrapped ResNet (backbone + main head) is
+            # saved: the aux heads are training-only, and this keeps the usual
+            # keys so Img2Vec loads it like any other classifier checkpoint.
+            meta = {'kind': 'classifier', 'architecture': args.model,
+                    'input_size': image_resize,
+                    # Fixed energy scale of the training images (None = the
+                    # per-image default); query_similar_proteins.py applies it.
+                    'energy_scaling': energy_scaling,
+                    'max_image_size': args.max_image_size,
+                    'resize': args.resize,
+                    'pretrained': args.pretrained,
+                    # Training settings, for provenance (search ignores them).
+                    'label_smoothing': args.label_smoothing,
+                    'sampling': args.sampling,
+                    'augmentation': bool(_augment),
+                    'frozen_layers': [] if args.model == 'resnet18' else None,
+                    'early_stop_metric': args.early_stop_metric,
+                    'early_stop_k': args.early_stop_k,
+                    'val_summary': val_summary,
+                    'drop_channels': drop_list}
+            if aux_weights:
+                meta.update(aux_heads=aux_weights, aux_test_accuracy=aux_test_accuracy)
             torch.save({
-                'state_dict': model.state_dict(),
-                'meta': {'kind': 'classifier', 'architecture': args.model,
-                         'input_size': image_resize,
-                         'max_image_size': args.max_image_size,
-                         'resize': args.resize,
-                         'pretrained': args.pretrained},
+                'state_dict': (model.base if aux_weights else model).state_dict(),
+                'meta': meta,
             }, model_path)
-            print(f'Saved model to {model_path}')
+            print(f'Saved model to {model_path}'
+                  + (' (backbone + main head; aux heads not saved)' if aux_weights else ''))
 
         if args.save_test_list:
             write_prefix_list(test_indices, full_dataset,
@@ -1562,5 +2205,6 @@ if __name__ == '__main__':
                       test_loader,
                       num_preds=10,
                       labels_to_names=full_dataset.labels_to_names,
-                      fig_path=os.path.join(output_dir, f'sample_preds{suffix}.png'))
+                      fig_path=os.path.join(output_dir, f'sample_preds{suffix}.png'),
+                      output_key=main_key, target_col=main_col)
 
